@@ -1,0 +1,1858 @@
+diff -ruN a/Kbuild b/Kbuild
+--- a/Kbuild	2026-11-16 01:07:05.000000000 +0800
++++ b/Kbuild	2026-12-21 22:20:49.000000000 +0800
+@@ -115,7 +115,7 @@
+ ifneq ($(KBUILD_EXTMOD),)
+ # 6.18 exports the external module source as srcroot when M/MO are used.
+ ifneq ($(srcroot),)
+-KSU_KERNEL_DIR := $(srcroot)
++# renoir 5.4: srcroot is the kernel tree, not the external module source
+ endif
+ endif
+ ifndef KSU_KERNEL_DIR
+@@ -126,7 +126,7 @@
+ endif
+ endif
+ 
+-ccflags-y += -I$(KSU_KERNEL_DIR) -I$(KSU_KERNEL_DIR)/include
++ccflags-y += -I$(src) -I$(src)/include
+ 
+ # preinit runner: a static nolibc binary embedded into kernelsu, see preinit/.
+ # It is built against the installed UAPI headers of the target kernel
+@@ -197,8 +197,8 @@
+ $(shell cd $(KSU_SRC) 2>/dev/null && [ -f ../.git/shallow ] && $(GIT_BIN) fetch --unshallow 2>/dev/null)
+ 
+ GITHUB_API_BASE  := https://api.github.com/repos/$(REPO_OWNER)/$(REPO_NAME)
+-KSU_GITHUB_VER   := $(shell $(CURL_BIN) -s "$(GITHUB_API_BASE)/releases/latest" 2>/dev/null | grep '"tag_name":' | sed -E 's/.*"v?([^"]+)".*/\1/')
+-GITHUB_COMMITS   := $(shell $(CURL_BIN) -sI "$(GITHUB_API_BASE)/commits?sha=$(REPO_BRANCH)&per_page=1" 2>/dev/null | grep -i "link:" | sed -n 's/.*page=\([0-9]*\)>; rel="last".*/\1/p')
++KSU_GITHUB_VER   := 3.0.0
++GITHUB_COMMITS   := 9001
+ LOCAL_COUNT     := $(if $(GITHUB_COMMITS),$(GITHUB_COMMITS),$(git_commit_count))
+ KSU_VERSION     := $(if $(LOCAL_COUNT),$(shell expr $(VERSION_BASE) + $(LOCAL_COUNT) - $(VERSION_OFFSET)),$(VERSION_BASE))
+ VERSION_TAG     := $(or $(KSU_GITHUB_VER),$(git_latest_tag),3.0.0)
+diff -ruN a/core/init.c b/core/init.c
+--- a/core/init.c	2026-11-16 01:07:05.000000000 +0800
++++ b/core/init.c	2026-12-21 22:40:06.000000000 +0800
+@@ -100,6 +100,9 @@
+ static char *spoof_version = NULL;
+ module_param(spoof_version, charp, 0);
+ 
++static bool keep_permissive = true;
++module_param(keep_permissive, bool, 0);
++
+ int __init kernelsu_init(void)
+ {
+     int ret;
+@@ -204,9 +207,11 @@
+         ksu_feature_apply_forced();
+         ksu_extension_apply_forced();
+ 
+-        if (!getenforce()) {
++        if (!keep_permissive && !getenforce()) {
+             pr_info("Permissive SELinux, enforcing\n");
+             setenforce(true);
++        } else if (!getenforce()) {
++            pr_info("Permissive SELinux, keeping permissive (keep_permissive=1)\n");
+         }
+ 
+     } else {
+diff -ruN a/extension/cpu_spoof.c b/extension/cpu_spoof.c
+--- a/extension/cpu_spoof.c	2026-11-16 01:07:05.000000000 +0800
++++ b/extension/cpu_spoof.c	2026-12-21 22:40:06.000000000 +0800
+@@ -173,8 +173,13 @@
+                         (struct clocksource **)find_kernel_symbol_exact(
+                             "curr_clocksource");
+                     if (curr_cs_ptr && *curr_cs_ptr) {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0)
+                         (*curr_cs_ptr)->vdso_clock_mode =
+                             VDSO_CLOCKMODE_ARCHTIMER;
++#elif defined(CONFIG_ARCH_CLOCKSOURCE_DATA)
++                        (*curr_cs_ptr)->archdata.clock_mode =
++                            VDSO_CLOCKMODE_ARCHTIMER;
++#endif
+                     } else {
+                         pr_warn("ksu: set_spoof_cpu failed to resolve 'curr_clocksource'\n");
+                         ++missing;
+diff -ruN a/feature/kernel_umount.c b/feature/kernel_umount.c
+--- a/feature/kernel_umount.c	2026-11-16 01:07:05.000000000 +0800
++++ b/feature/kernel_umount.c	2026-12-21 22:43:50.000000000 +0800
+@@ -9,6 +9,7 @@
+ #include <linux/path.h>
+ #include <linux/printk.h>
+ #include <linux/types.h>
++#include <linux/version.h>
+ 
+ #include "feature/kernel_umount.h"
+ #include "klog.h" // IWYU pragma: keep
+@@ -17,6 +18,7 @@
+ #include "policy/feature.h"
+ #include "runtime/ksud_boot.h"
+ #include "ksu.h"
++#include "util.h"
+ 
+ static bool ksu_kernel_umount_enabled = true;
+ 
+@@ -41,6 +43,7 @@
+     .set_handler = kernel_umount_feature_set,
+ };
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+ extern int path_umount(struct path *path, int flags);
+ 
+ static void ksu_umount_mnt(const char *mnt, struct path *path, int flags)
+@@ -50,6 +53,21 @@
+         pr_info("umount %s failed: %d\n", mnt, err);
+     }
+ }
++#else
++static void ksu_umount_mnt(const char *mnt, struct path *path, int flags)
++{
++    mm_segment_t old_fs = get_fs();
++    int err;
++
++    set_fs(KERNEL_DS);
++    err = (int)ksyscall(umount, (char __user *)mnt, flags);
++    set_fs(old_fs);
++    path_put(path);
++    if (err) {
++        pr_info("umount %s failed: %d\n", mnt, err);
++    }
++}
++#endif
+ 
+ static void try_umount(const char *mnt, int flags)
+ {
+diff -ruN a/feature/selinux_hide.c b/feature/selinux_hide.c
+--- a/feature/selinux_hide.c	2026-11-16 01:07:05.000000000 +0800
++++ b/feature/selinux_hide.c	2026-12-21 22:40:06.000000000 +0800
+@@ -1,3 +1,5 @@
++#include <linux/version.h>
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+ #include "selinux_hide.h"
+ #include "infra/symbol_resolver.h"
+ #include "linux/jump_label.h"
+@@ -1561,3 +1563,42 @@
+     avd->allowed = 0xffffffff;
+     goto out;
+ }
++
++#else
++#include <linux/errno.h>
++#include "feature/selinux_hide.h"
++#include "policy/feature.h"
++#include "klog.h"
++
++static int selinux_hide_feature_get(u64 *value)
++{
++    *value = 0;
++    return 0;
++}
++
++static int selinux_hide_feature_set(u64 value)
++{
++    return value ? -EOPNOTSUPP : 0;
++}
++
++static const struct ksu_feature_handler selinux_hide_handler = {
++    .feature_id = KSU_FEATURE_SELINUX_HIDE,
++    .name = "selinux_hide",
++    .get_handler = selinux_hide_feature_get,
++    .set_handler = selinux_hide_feature_set,
++};
++
++void __init ksu_selinux_hide_init(void)
++{
++    ksu_register_feature_handler(&selinux_hide_handler);
++}
++
++void __exit ksu_selinux_hide_exit(void)
++{
++    ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
++}
++
++void ksu_selinux_hide_drop_backup_if_unused(void) {}
++void ksu_selinux_hide_handle_second_stage(void) {}
++void ksu_selinux_hide_handle_post_fs_data(void) {}
++#endif
+diff -ruN a/feature/sucompat.c b/feature/sucompat.c
+--- a/feature/sucompat.c	2026-11-16 01:07:05.000000000 +0800
++++ b/feature/sucompat.c	2026-12-21 22:22:08.000000000 +0800
+@@ -5,7 +5,7 @@
+ #include <linux/preempt.h>
+ #include <linux/printk.h>
+ #include <linux/mm.h>
+-#include <linux/pgtable.h>
++#include <asm/pgtable.h>
+ #include <linux/uaccess.h>
+ #include <asm/current.h>
+ #include <linux/cred.h>
+diff -ruN a/hook/arm64/patch_memory.c b/hook/arm64/patch_memory.c
+--- a/hook/arm64/patch_memory.c	2026-11-16 01:07:05.000000000 +0800
++++ b/hook/arm64/patch_memory.c	2026-12-21 22:46:02.000000000 +0800
+@@ -7,6 +7,8 @@
+ 
+ #include "../patch_memory.h"
+ #include "klog.h" // IWYU pragma: keep
++#include <linux/version.h>
++#include "util.h"
+ #include "linux/cpumask.h"
+ #include "linux/gfp.h" // IWYU pragma: keep
+ #include "linux/uaccess.h"
+@@ -45,22 +47,34 @@
+ #endif
+ 
+     pud = pud_offset(p4d, addr);
+-    if (pud_none(*pud) || pud_bad(*pud))
++    if (pud_none(*pud))
+         goto fail;
+ #if defined(pud_leaf)
+     if (pud_leaf(*pud)) {
+         return __pud_to_phys(*pud) + ((addr & ~PUD_MASK));
+     }
++#elif LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
++    if (pud_sect(*pud)) {
++        return __pud_to_phys(*pud) + ((addr & ~PUD_MASK));
++    }
+ #endif
++    if (pud_bad(*pud))
++        goto fail;
+ 
+     pmd = pmd_offset(pud, addr);
++    if (pmd_none(*pmd))
++        goto fail;
+ #if defined(pmd_leaf)
+     if (pmd_leaf(*pmd)) {
+         return __pmd_to_phys(*pmd) + ((addr & ~PMD_MASK));
+     }
++#elif LINUX_VERSION_CODE < KERNEL_VERSION(5, 6, 0)
++    if (pmd_sect(*pmd)) {
++        return __pmd_to_phys(*pmd) + ((addr & ~PMD_MASK));
++    }
+ #endif
+ 
+-    if (pmd_none(*pmd) || pmd_bad(*pmd))
++    if (pmd_bad(*pmd))
+         goto fail;
+ 
+     pte = pte_offset_kernel(pmd, addr);
+diff -ruN a/hook/riscv64/patch_memory.c b/hook/riscv64/patch_memory.c
+--- a/hook/riscv64/patch_memory.c	2026-11-16 01:07:05.000000000 +0800
++++ b/hook/riscv64/patch_memory.c	2026-12-21 22:22:08.000000000 +0800
+@@ -4,7 +4,7 @@
+ #include <linux/mm.h>
+ #include <linux/mutex.h>
+ #include <linux/overflow.h>
+-#include <linux/pgtable.h>
++#include <asm/pgtable.h>
+ #include <linux/stop_machine.h>
+ #include <linux/uaccess.h>
+ #include <asm/cacheflush.h>
+diff -ruN a/hook/setuid_hook.c b/hook/setuid_hook.c
+--- a/hook/setuid_hook.c	2026-11-16 01:07:05.000000000 +0800
++++ b/hook/setuid_hook.c	2026-12-21 22:47:44.000000000 +0800
+@@ -28,7 +28,13 @@
+ 
+     if (unlikely(is_uid_manager(new_uid))) {
+         spin_lock_irq(&current->sighand->siglock);
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
++        clear_thread_flag(TIF_SECCOMP);
++        current->seccomp.mode = 0;
++        smp_mb();
++#else
+         ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
++#endif
+         ksu_set_task_tracepoint_flag(current);
+         spin_unlock_irq(&current->sighand->siglock);
+ 
+@@ -37,11 +43,19 @@
+     }
+ 
+     if (ksu_is_allow_uid_for_current(new_uid)) {
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
++        spin_lock_irq(&current->sighand->siglock);
++        clear_thread_flag(TIF_SECCOMP);
++        current->seccomp.mode = 0;
++        smp_mb();
++        spin_unlock_irq(&current->sighand->siglock);
++#else
+         if (current->seccomp.mode == SECCOMP_MODE_FILTER && current->seccomp.filter) {
+             spin_lock_irq(&current->sighand->siglock);
+             ksu_seccomp_allow_cache(current->seccomp.filter, __NR_reboot);
+             spin_unlock_irq(&current->sighand->siglock);
+         }
++#endif
+         ksu_set_task_tracepoint_flag(current);
+     } else {
+         ksu_clear_task_tracepoint_flag_if_needed(current);
+diff -ruN a/hook/syscall_event_bridge.c b/hook/syscall_event_bridge.c
+--- a/hook/syscall_event_bridge.c	2026-11-16 01:07:05.000000000 +0800
++++ b/hook/syscall_event_bridge.c	2026-12-21 22:47:44.000000000 +0800
+@@ -20,6 +20,12 @@
+ #include "hook/syscall_event_bridge.h"
+ #include "feature/adb_root.h"
+ #include "preinit/preinit.h"
++#include <linux/version.h>
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
++#include <uapi/linux/prctl.h>
++#include <uapi/linux/seccomp.h>
++#include "manager/manager_identity.h"
++#endif
+ 
+ static int ksu_handle_init_mark_tracker(const char __user **filename_user)
+ {
+@@ -141,3 +147,23 @@
+     ksu_handle_setresuid(old_uid, current_uid().val);
+     return ret;
+ }
++
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
++long __nocfi ksu_hook_prctl(int orig_nr, const struct pt_regs *regs)
++{
++    unsigned long option = (unsigned long)PT_REGS_SYSCALL_PARM1(regs);
++    if (option == PR_SET_SECCOMP && is_uid_manager(current_uid().val)) {
++        return 0;
++    }
++    return ksu_syscall_table[orig_nr](regs);
++}
++
++long __nocfi ksu_hook_seccomp(int orig_nr, const struct pt_regs *regs)
++{
++    unsigned long op = (unsigned long)PT_REGS_SYSCALL_PARM1(regs);
++    if (op == SECCOMP_SET_MODE_FILTER && is_uid_manager(current_uid().val)) {
++        return 0;
++    }
++    return ksu_syscall_table[orig_nr](regs);
++}
++#endif
+diff -ruN a/hook/syscall_event_bridge.h b/hook/syscall_event_bridge.h
+--- a/hook/syscall_event_bridge.h	2026-11-16 01:07:05.000000000 +0800
++++ b/hook/syscall_event_bridge.h	2026-12-21 22:47:44.000000000 +0800
+@@ -2,6 +2,7 @@
+ #define __KSU_H_SYSCALL_EVENT_BRIDGE
+ 
+ #include <asm/ptrace.h>
++#include <linux/version.h>
+ 
+ long ksu_hook_newfstatat(int orig_nr, const struct pt_regs *regs);
+ long ksu_hook_faccessat(int orig_nr, const struct pt_regs *regs);
+@@ -9,6 +10,10 @@
+ long ksu_hook_execveat(int orig_nr, const struct pt_regs *regs);
+ long ksu_hook_setresuid(int orig_nr, const struct pt_regs *regs);
+ long ksu_hook_clone(int orig_nr, const struct pt_regs *regs);
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
++long ksu_hook_prctl(int orig_nr, const struct pt_regs *regs);
++long ksu_hook_seccomp(int orig_nr, const struct pt_regs *regs);
++#endif
+ 
+ void ksu_stop_ksud_execve_hook(void);
+ 
+diff -ruN a/hook/syscall_hook_manager.c b/hook/syscall_hook_manager.c
+--- a/hook/syscall_hook_manager.c	2026-11-16 01:07:05.000000000 +0800
++++ b/hook/syscall_hook_manager.c	2026-12-21 22:47:44.000000000 +0800
+@@ -141,6 +141,10 @@
+     ksu_register_syscall_hook(__NR_execveat, ksu_hook_execveat);
+     ksu_register_syscall_hook(__NR_newfstatat, ksu_hook_newfstatat);
+     ksu_register_syscall_hook(__NR_faccessat, ksu_hook_faccessat);
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
++    ksu_register_syscall_hook(__NR_prctl, ksu_hook_prctl);
++    ksu_register_syscall_hook(__NR_seccomp, ksu_hook_seccomp);
++#endif
+ 
+ #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
+     ret = register_trace_prio_sys_enter(ksu_sys_enter_handler, NULL, INT_MIN);
+@@ -177,6 +181,10 @@
+     ksu_unregister_syscall_hook(__NR_execveat);
+     ksu_unregister_syscall_hook(__NR_newfstatat);
+     ksu_unregister_syscall_hook(__NR_faccessat);
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
++    ksu_unregister_syscall_hook(__NR_prctl);
++    ksu_unregister_syscall_hook(__NR_seccomp);
++#endif
+ 
+     ksu_syscall_hook_exit();
+ 
+diff -ruN a/include/uapi/app_profile.h b/include/uapi/app_profile.h
+--- a/include/uapi/app_profile.h	1970-01-01 08:00:00.000000000 +0800
++++ b/include/uapi/app_profile.h	2026-11-16 01:07:05.000000000 +0800
+@@ -0,0 +1,67 @@
++#ifndef __KSU_UAPI_APP_PROFILE_H
++#define __KSU_UAPI_APP_PROFILE_H
++
++#include <linux/types.h>
++
++#define KSU_APP_PROFILE_VER 4
++#define KSU_MAX_PACKAGE_NAME 256
++/* NGROUPS_MAX for Linux is 65535 generally, but we only supports 32 groups. */
++#define KSU_MAX_GROUPS 32
++#define KSU_SELINUX_DOMAIN 64
++
++#define FLAG_KSU_NO_NEW_PRIVS (1ULL << 0)
++
++struct root_profile {
++    __s32 uid;
++    __s32 gid;
++
++    __u32 groups_count;
++    __s32 groups[KSU_MAX_GROUPS];
++
++    /* kernel_cap_t is u32[2] for capabilities v3 */
++    struct {
++        __u64 effective;
++        __u64 permitted;
++        __u64 inheritable;
++    } capabilities;
++
++    char selinux_domain[KSU_SELINUX_DOMAIN];
++
++    __s32 namespaces;
++
++    __u64 flags;
++};
++
++struct non_root_profile {
++    bool umount_modules;
++};
++
++struct app_profile {
++    /*
++     * It may be utilized for backward compatibility, although we have never
++     * explicitly made any promises regarding this.
++     */
++    __u32 version;
++
++    /* this is usually the package of the app, but can be other value for special apps */
++    char key[KSU_MAX_PACKAGE_NAME];
++    __s32 curr_uid;
++    bool allow_su;
++
++    union {
++        struct {
++            bool use_default;
++            char template_name[KSU_MAX_PACKAGE_NAME];
++
++            struct root_profile profile;
++        } rp_config;
++
++        struct {
++            bool use_default;
++
++            struct non_root_profile profile;
++        } nrp_config;
++    };
++};
++
++#endif
+diff -ruN a/include/uapi/extension.h b/include/uapi/extension.h
+--- a/include/uapi/extension.h	1970-01-01 08:00:00.000000000 +0800
++++ b/include/uapi/extension.h	2026-11-16 01:07:05.000000000 +0800
+@@ -0,0 +1,269 @@
++#ifndef __KSU_UAPI_EXTENSION_H
++#define __KSU_UAPI_EXTENSION_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#include "uapi/manager.h"
++#include "uapi/supercall.h"
++
++/*
++ * Extension subsystem architecture.
++ *
++ * The original kernel/policy/feature.{h,c} covers small, single-bit
++ * features (su_compat, kernel_umount, sulog, etc.). Some KernelSU
++ * subsystems however need a full UI surface (multiple lists, richer
++ * payloads), so they used to expose their own ioctl numbers
++ * (KSU_IOCTL_KPM, KSU_IOCTL_MANAGER, KSU_IOCTL_ADD_TRY_UMOUNT,
++ *  KSU_IOCTL_LIST_TRY_UMOUNT, KSU_IOCTL_SET_SPOOF_CPU,
++ *  KSU_IOCTL_ENABLE_KPM, ...).
++ *
++ * The extension subsystem unifies them behind a single ioctl,
++ * KSU_IOCTL_EXTENSION. The first four bytes of each ioctl payload are
++ * the extension id (enum ksu_extension_id). The remaining bytes are
++ * opaque to the ioctl dispatcher and decoded by the registered
++ * extension handler.
++ *
++ * There are three flavours of extension:
++ *
++ *   - "value-flavored": get/set a single u64 via ksu_extension_cmd.value.
++ *     Suitable for sticky enable bits (DYNAMIC_MANAGER).
++ *
++ *   - "io-flavored"   : the handler receives the raw user pointer
++ *     (cmd.user_ptr) and payload, e.g. CPU spoof keeps its existing
++ *     ksu_set_spoof_cpu_cmd shape and is just forwarded; KPM
++ *     forwards ksu_kpm_cmd; umount paths forward ksu_extension_umount_cmd.
++ *
++ *   - "io-only + get" : like KPM, supports a value GET to advertise
++ *     compile-time availability (e.g. CONFIG_KPM) but has no
++ *     runtime sticky SET. KSU_EXTENSION_SET returns -EOPNOTSUPP.
++ *
++ * Each handler advertises its flavour through the ksu_extension_handler
++ * registration so userspace can probe it via KSU_EXTENSION_GET and read
++ * cmd.supported.
++ *
++ * ---------------------------------------------------------------------
++ * Capability bits (cmd.supported)
++ * ---------------------------------------------------------------------
++ *
++ * cmd.supported is a flag field filled by the kernel on every successful
++ * call. It is the single source of truth for "what can this extension
++ * do"; userspace must not keep a parallel table, because such a table
++ * silently drifts from the kernel's handler table.
++ *
++ *   - bit 0: KSU_FEATURE_FLAG_SUPPORTED  a handler is registered
++ *   - bit 1: KSU_EXTENSION_FLAG_STICKY   runtime get/set of a u64 exists,
++ *                                        so a toggle is meaningful
++ *   - bit 2: KSU_EXTENSION_FLAG_PERSIST  the sticky value survives reboot
++ *                                        (userspace persists and replays it)
++ *   - bit 3: KSU_EXTENSION_FLAG_PER_UID  the extension's state is scoped
++ *                                        per uid, not one global value
++ *   - bit 4: KSU_EXTENSION_FLAG_REBOOT   changes only take effect after a
++ *                                        reboot
++ *   - bit 7: KSU_EXTENSION_FLAG_FORCED   pinned by force_extension=; SET and
++ *                                        WIPE are refused with -EPERM
++ *
++ * Bits 5, 6 and 8..31 are reserved: the kernel never sets them and
++ * userspace must ignore them.
++ *
++ * ---------------------------------------------------------------------
++ * Extension ABI version
++ * ---------------------------------------------------------------------
++ *
++ * cmd.api_version carries the extension ABI version the caller speaks and
++ * is overwritten with the kernel's version on success. It exists so a
++ * handler can refuse a caller that is too old to build the payload the
++ * handler expects: the handler declares a minimum version and the kernel
++ * answers -EOPNOTSUPP instead of parsing a struct the caller never knew
++ * about. 0 means "client predates this field" and is treated as ABI 1.
++ *
++ * The capability bits above bit 0 are only meaningful on a kernel that
++ * answers KSU_EXTENSION_ABI. A version field alone cannot distinguish
++ * "new kernel" from "old kernel", because kernels that predate this field
++ * simply echo cmd.api_version back verbatim. The probe removes the
++ * ambiguity by using an id that is out of range for the handler table, so
++ * an old kernel rejects it with -EINVAL:
++ *
++ *   id  = KSU_EXTENSION_ABI_PROBE_ID   (never a real extension)
++ *   op  = KSU_EXTENSION_ABI
++ *   out: cmd.api_version = highest ABI version the kernel speaks (>= 1)
++ *
++ * ABI 2 adds KSU_EXTENSION_ENUM, which lets userspace discover handlers
++ * without a compiled-in copy of enum ksu_extension_id.
++ *
++ * Userspace MUST treat any error from the probe as "legacy kernel, the
++ * capability bits are unavailable" and fall back to its own knowledge for
++ * that boot only.
++ */
++
++enum ksu_extension_id {
++    KSU_EXTENSION_KPM = 0,
++    KSU_EXTENSION_CPU_SPOOF = 1,
++    KSU_EXTENSION_UMOUNT_PATHS = 2,
++    KSU_EXTENSION_DYNAMIC_MANAGER = 3,
++    KSU_EXTENSION_SUSFS = 4,
++    KSU_EXTENSION_VERSION_SPOOF = 5,
++
++    KSU_EXTENSION_MAX
++};
++
++/* Operation discriminator for the unified KSU_IOCTL_EXTENSION. */
++#define KSU_EXTENSION_GET  1u
++#define KSU_EXTENSION_SET  2u
++#define KSU_EXTENSION_IO   3u
++#define KSU_EXTENSION_WIPE 4u
++/* Answers the extension ABI probe; see the api_version discussion above. */
++#define KSU_EXTENSION_ABI  5u
++/*
++ * Enumerates registered handlers so userspace does not need a mirror of
++ * enum ksu_extension_id. ABI 2+ only.
++ *
++ *   id       = KSU_EXTENSION_ABI_PROBE_ID (keeps pre-ABI-2 kernels rejecting
++ *              the call with -EINVAL instead of misreading it)
++ *   value    = zero-based index among registered handlers
++ *   user_ptr = struct ksu_extension_desc __user *
++ *
++ * Returns 0 and fills the descriptor, or -ENOENT once index is past the last
++ * registered handler. The reply also echoes id/supported/api_version, but the
++ * descriptor is the authoritative copy.
++ */
++#define KSU_EXTENSION_ENUM 6u
++
++/*
++ * Extension ABI version spoken by this kernel, and the id reserved for the
++ * probe that reports it. The id is deliberately out of range for
++ * enum ksu_extension_id so kernels that predate the probe reject the call
++ * with -EINVAL instead of treating it as a regular GET.
++ */
++#define KSU_EXTENSION_API_VERSION   2u
++#define KSU_EXTENSION_ABI_PROBE_ID  0xFFFFFFFFu
++
++/* Longest handler name reported through KSU_EXTENSION_ENUM, including NUL. */
++#define KSU_EXTENSION_NAME_LEN 32
++
++/*
++ * One handler as reported by KSU_EXTENSION_ENUM. `caps` carries the same
++ * semantic bits as cmd.supported plus KSU_FEATURE_FLAG_SUPPORTED; `forced`
++ * is split out because it is mutable boot state, not a handler property.
++ * `min_api_version` is the lowest caller ABI the handler accepts (0 = any).
++ */
++struct ksu_extension_desc {
++    __u32 id;
++    __u32 caps;
++    __u32 min_api_version;
++    __u32 forced;
++    char name[KSU_EXTENSION_NAME_LEN];
++};
++
++/* Capability bits returned in cmd.supported.
++ * KSU_FEATURE_FLAG_SUPPORTED is shared with uapi/supercall.h; bit 7 keeps
++ * its historical value so managers built before the other bits existed
++ * still read FORCED correctly. */
++#define KSU_EXTENSION_FLAG_STICKY   (1u << 1)
++#define KSU_EXTENSION_FLAG_PERSIST  (1u << 2)
++#define KSU_EXTENSION_FLAG_PER_UID  (1u << 3)
++#define KSU_EXTENSION_FLAG_REBOOT   (1u << 4)
++#define KSU_EXTENSION_FLAG_FORCED   (1u << 7)
++
++/* Common header for the unified extension ioctl. */
++struct ksu_extension_cmd {
++    __u32 id;                  /* ksu_extension_id, in */
++    __u32 op;                  /* KSU_EXTENSION_* in */
++    __u32 supported;           /* capability bitfield, out (see above) */
++    __u32 api_version;         /* extension ABI version, in/out (see above) */
++    __u64 value;               /* sticky state bit, in/out */
++    __u64 user_ptr;            /* opaque user pointer, in (for KSU_EXTENSION_IO) */
++};
++
++// 0. KPM
++static const __u32 SUKISU_KPM_LOAD = 1;
++static const __u32 SUKISU_KPM_UNLOAD = 2;
++static const __u32 SUKISU_KPM_NUM = 3;
++static const __u32 SUKISU_KPM_LIST = 4;
++static const __u32 SUKISU_KPM_INFO = 5;
++static const __u32 SUKISU_KPM_CONTROL = 6;
++static const __u32 SUKISU_KPM_VERSION = 7;
++/* Optional event-aware load used for boot-stage modules. */
++static const __u32 SUKISU_KPM_LOAD_EVENT = 8;
++
++struct ksu_kpm_cmd {
++    __aligned_u64 control_code;
++    __aligned_u64 arg1;
++    __aligned_u64 arg2;
++    __aligned_u64 result_code;
++};
++
++/* arg2 payload for SUKISU_KPM_LOAD_EVENT. Both fields are user pointers. */
++struct ksu_kpm_load_event_cmd {
++    __aligned_u64 args;
++    __aligned_u64 event;
++};
++
++// 1. CPU_SPOOF
++struct ksu_set_spoof_cpu_cmd {
++    __u32 cpu_index;  /* Target processor core index */
++    __u32 midr;       /* Main ID Register payload */
++    __u32 bogomips;   /* BogoMIPS performance timing metric */
++    __u64 hwcap;      /* Main ELF Hardware Capabilities mask */
++    __u64 hwcap2;     /* Auxiliary ELF Hardware Capabilities mask */
++};
++// 2. UMOUNT_PATHS
++struct ksu_list_try_umount_cmd {
++    __aligned_u64 arg; // User buffer
++    __u32 buf_size; // Buffer size provided by userspace
++};
++
++/*
++ * Umount paths extension io payload. A small header is followed by the
++ * legacy ksu_add_try_umount_cmd or ksu_list_try_umount_cmd payload.
++ * Both userspace (manager/app/src/main/cpp/ksu.cc) and the kernel
++ * handler (kernel/extension/umount_paths.c) build/read this layout.
++ */
++struct ksu_extension_umount_cmd {
++    __u32 op;                  /* KSU_UMOUNT_IO_OP_* in */
++    __u32 reserved;
++    union {
++        struct ksu_add_try_umount_cmd add;
++        struct ksu_list_try_umount_cmd list;
++    } payload;
++};
++
++#define KSU_UMOUNT_IO_OP_ADD  1u
++#define KSU_UMOUNT_IO_OP_DEL  2u
++#define KSU_UMOUNT_IO_OP_LIST 3u
++
++/* 5. VERSION_SPOOF */
++#define KSU_VERSION_SPOOF_IO_GET   1u
++#define KSU_VERSION_SPOOF_IO_SET   2u
++#define KSU_VERSION_SPOOF_IO_RESET 3u
++#define KSU_VERSION_SPOOF_WORKING_VERSION (1u << 0)
++#define KSU_VERSION_SPOOF_FULL_VERSION    (1u << 1)
++#define KSU_VERSION_SPOOF_UAPI_VERSION    (1u << 2)
++#define KSU_VERSION_SPOOF_MASK_ALL \
++    (KSU_VERSION_SPOOF_WORKING_VERSION | KSU_VERSION_SPOOF_FULL_VERSION | \
++     KSU_VERSION_SPOOF_UAPI_VERSION)
++struct ksu_version_spoof_cmd {
++    __u32 op;
++    __u32 mask;
++    __u32 working_version;
++    __u32 uapi_version;
++    char full_version[255];
++    /* Read-only build values returned by GET. */
++    __u32 default_working_version;
++    __u32 default_uapi_version;
++    char default_full_version[255];
++};
++
++/* IOCTL command: one ioctl, extension handlers are enumerated above. */
++static const __u32 KSU_IOCTL_EXTENSION =
++    _IOC(_IOC_READ | _IOC_WRITE, 'K', 300, sizeof(struct ksu_extension_cmd));
++
++/*
++ * NOTE: the `force_extension=<id>:<value>` boot-config encoding is
++ * kernel-internal ABI between `force_extension_param_set()` and the
++ * per-handler `apply_forced` callback. It does NOT cross the
++ * user/kernel boundary on this code path. Its macros and full
++ * documentation live in kernel/extension/extension.h, not here.
++ */
++
++#endif /* __KSU_UAPI_EXTENSION_H */
+diff -ruN a/include/uapi/feature.h b/include/uapi/feature.h
+--- a/include/uapi/feature.h	1970-01-01 08:00:00.000000000 +0800
++++ b/include/uapi/feature.h	2026-11-16 01:07:05.000000000 +0800
+@@ -0,0 +1,25 @@
++#ifndef __KSU_UAPI_FEATURE_H
++#define __KSU_UAPI_FEATURE_H
++
++enum ksu_feature_id {
++    KSU_FEATURE_SU_COMPAT = 0,
++    KSU_FEATURE_KERNEL_UMOUNT = 1,
++    KSU_FEATURE_SULOG = 2,
++    KSU_FEATURE_ADB_ROOT = 3,
++    KSU_FEATURE_SELINUX_HIDE = 4,
++    // 5 was webview_zygote_umount (v3.3.0), keep it unused so stale configs don't apply
++    KSU_FEATURE_SHELL_SU_ADB_ONLY = 6,
++
++    /*
++     * Fork-local features start at 16. Upstream allocates from 0 upwards, so a
++     * gap here keeps a rebase from silently renumbering a feature that the
++     * manager and the on-disk .feature_config already refer to by id.
++     */
++    KSU_FEATURE_MOUNT_HIDE = 16,
++
++    KSU_FEATURE_AVC_SPOOF = 10003,
++
++    KSU_FEATURE_MAX
++};
++
++#endif
+diff -ruN a/include/uapi/ksu.h b/include/uapi/ksu.h
+--- a/include/uapi/ksu.h	1970-01-01 08:00:00.000000000 +0800
++++ b/include/uapi/ksu.h	2026-11-16 01:07:05.000000000 +0800
+@@ -0,0 +1,12 @@
++#ifndef __KSU_UAPI_KSU_H
++#define __KSU_UAPI_KSU_H
++
++#include "uapi/supercall.h"
++#include "uapi/app_profile.h"
++#include "uapi/feature.h"
++#include "uapi/extension.h"
++#include "uapi/selinux.h"
++#include "uapi/sulog.h"
++#include "uapi/manager.h"
++
++#endif // __KSU_UAPI_KSU_H
+\ No newline at end of file
+diff -ruN a/include/uapi/manager.h b/include/uapi/manager.h
+--- a/include/uapi/manager.h	1970-01-01 08:00:00.000000000 +0800
++++ b/include/uapi/manager.h	2026-11-16 01:07:05.000000000 +0800
+@@ -0,0 +1,35 @@
++#ifndef __KSU_UAPI_MANAGER_H
++#define __KSU_UAPI_MANAGER_H
++
++#include <linux/types.h>
++
++#define KSU_MANAGER_MAX_ENTRIES 16
++#define KSU_MANAGER_PACKAGE_LENGTH 128
++#define KSU_MANAGER_HASH_LENGTH 64
++#define KSU_MAX_DYNAMIC_MANAGERS KSU_MANAGER_MAX_ENTRIES
++
++#define KSU_MANAGER_GET 0
++#define KSU_MANAGER_ADD 1
++#define KSU_MANAGER_REMOVE 2
++#define KSU_MANAGER_SET_ENABLED 3
++#define KSU_MANAGER_CLEAR 4
++
++struct ksu_manager_entry {
++    __u32 cert_size;
++    __u32 uid;
++    char package[KSU_MANAGER_PACKAGE_LENGTH];
++    char hash[KSU_MANAGER_HASH_LENGTH + 1];
++};
++
++struct ksu_manager_cmd {
++    __u32 operation;
++    __u32 enabled;
++    __u32 count;
++    __u32 cert_size;
++    __u32 uid;
++    char package[KSU_MANAGER_PACKAGE_LENGTH];
++    char hash[KSU_MANAGER_HASH_LENGTH + 1];
++    struct ksu_manager_entry entries[KSU_MANAGER_MAX_ENTRIES];
++};
++
++#endif
+diff -ruN a/include/uapi/selinux.h b/include/uapi/selinux.h
+--- a/include/uapi/selinux.h	1970-01-01 08:00:00.000000000 +0800
++++ b/include/uapi/selinux.h	2026-11-16 01:07:05.000000000 +0800
+@@ -0,0 +1,31 @@
++#ifndef __KSU_UAPI_SELINUX_H
++#define __KSU_UAPI_SELINUX_H
++
++#include <linux/types.h>
++
++static const __u32 KSU_SEPOLICY_CMD_NORMAL_PERM = 1;
++static const __u32 KSU_SEPOLICY_CMD_XPERM = 2;
++static const __u32 KSU_SEPOLICY_CMD_TYPE_STATE = 3;
++static const __u32 KSU_SEPOLICY_CMD_TYPE = 4;
++static const __u32 KSU_SEPOLICY_CMD_TYPE_ATTR = 5;
++static const __u32 KSU_SEPOLICY_CMD_ATTR = 6;
++static const __u32 KSU_SEPOLICY_CMD_TYPE_TRANSITION = 7;
++static const __u32 KSU_SEPOLICY_CMD_TYPE_CHANGE = 8;
++static const __u32 KSU_SEPOLICY_CMD_GENFSCON = 9;
++
++static const __u32 KSU_SEPOLICY_SUBCMD_NORMAL_PERM_ALLOW = 1;
++static const __u32 KSU_SEPOLICY_SUBCMD_NORMAL_PERM_DENY = 2;
++static const __u32 KSU_SEPOLICY_SUBCMD_NORMAL_PERM_AUDITALLOW = 3;
++static const __u32 KSU_SEPOLICY_SUBCMD_NORMAL_PERM_DONTAUDIT = 4;
++
++static const __u32 KSU_SEPOLICY_SUBCMD_XPERM_ALLOW = 1;
++static const __u32 KSU_SEPOLICY_SUBCMD_XPERM_AUDITALLOW = 2;
++static const __u32 KSU_SEPOLICY_SUBCMD_XPERM_DONTAUDIT = 3;
++
++static const __u32 KSU_SEPOLICY_SUBCMD_TYPE_STATE_PERMISSIVE = 1;
++static const __u32 KSU_SEPOLICY_SUBCMD_TYPE_STATE_ENFORCE = 2;
++
++static const __u32 KSU_SEPOLICY_SUBCMD_TYPE_CHANGE_CHANGE = 1;
++static const __u32 KSU_SEPOLICY_SUBCMD_TYPE_CHANGE_MEMBER = 2;
++
++#endif
+diff -ruN a/include/uapi/sulog.h b/include/uapi/sulog.h
+--- a/include/uapi/sulog.h	1970-01-01 08:00:00.000000000 +0800
++++ b/include/uapi/sulog.h	2026-11-16 01:07:05.000000000 +0800
+@@ -0,0 +1,32 @@
++#ifndef __KSU_UAPI_SULOG_H
++#define __KSU_UAPI_SULOG_H
++
++#include <linux/sched.h>
++#include <linux/types.h>
++
++#define KSU_SULOG_EVENT_VERSION 1
++#ifndef TASK_COMM_LEN
++#define TASK_COMM_LEN 16
++#endif
++
++enum ksu_sulog_event_type {
++    KSU_SULOG_EVENT_ROOT_EXECVE = 1,
++    KSU_SULOG_EVENT_SUCOMPAT = 2,
++    KSU_SULOG_EVENT_IOCTL_GRANT_ROOT = 3,
++};
++
++struct ksu_sulog_event {
++    __u16 version;
++    __u16 event_type;
++    __s32 retval;
++    __u32 pid;
++    __u32 tgid;
++    __u32 ppid;
++    __u32 uid;
++    __u32 euid;
++    char comm[TASK_COMM_LEN];
++    __u32 filename_len;
++    __u32 argv_len;
++} __packed;
++
++#endif
+diff -ruN a/include/uapi/supercall.h b/include/uapi/supercall.h
+--- a/include/uapi/supercall.h	1970-01-01 08:00:00.000000000 +0800
++++ b/include/uapi/supercall.h	2026-11-16 01:07:05.000000000 +0800
+@@ -0,0 +1,230 @@
++﻿#ifndef __KSU_UAPI_SUPERCALL_H
++#define __KSU_UAPI_SUPERCALL_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#include "uapi/app_profile.h"
++#include "uapi/manager.h"
++
++// 2: allowlist v4 root profile flags
++// 3: scoped su-session driver fd
++// 4: add KSU_GET_INFO_FLAG_BUNDLED
++// 5: add EVENT_SERVICES with a start/skip result
++// 6: add KSU_IOCTL_LOOKUP_SYMBOLS and KSU_GET_INFO_FLAG_PREINIT; modules.rc and preinit may live under /metadata/vold/ksu
++static const __u32 KERNEL_SU_UAPI_VERSION = 6;
++
++/* Magic numbers for reboot hook to install fd */
++static const __u32 KSU_INSTALL_MAGIC1 = 0xDEADBEEF;
++static const __u32 KSU_INSTALL_MAGIC2 = 0xCAFEBABE;
++static const __u32 KSU_FULL_VERSION_STRING = 255;
++
++struct ksu_become_daemon_cmd {
++    __u8 token[65]; /* Input: daemon token (null-terminated) */
++};
++
++static const __u32 EVENT_POST_FS_DATA = 1;
++static const __u32 EVENT_BOOT_COMPLETED = 2;
++static const __u32 EVENT_MODULE_MOUNTED = 3;
++static const __u32 EVENT_SERVICES = 4;
++
++static const __u32 KSU_GET_INFO_FLAG_LKM = (1U << 0);
++static const __u32 KSU_GET_INFO_FLAG_MANAGER = (1U << 1);
++static const __u32 KSU_GET_INFO_FLAG_LATE_LOAD = (1U << 2);
++static const __u32 KSU_GET_INFO_FLAG_PR_BUILD = (1U << 3);
++static const __u32 KSU_GET_INFO_FLAG_BUNDLED = (1U << 4);
++/* The preinit runner will run module preinit actions on boot */
++static const __u32 KSU_GET_INFO_FLAG_PREINIT = (1U << 5);
++
++struct ksu_get_info_cmd {
++    __u32 version; /* Output: KERNEL_SU_VERSION */
++    __u32 flags; /* Output: KSU_GET_INFO_FLAG_* bits */
++    __u32 features; /* Output: max feature ID supported */
++    __u32 uapi_version; /* Output: KERNEL_SU_UAPI_VERSION */
++};
++
++struct ksu_get_info_legacy_cmd {
++    __u32 version; /* Output: KERNEL_SU_VERSION */
++    __u32 flags; /* Output: KSU_GET_INFO_FLAG_* bits */
++    __u32 features; /* Output: max feature ID supported */
++};
++
++struct ksu_report_event_cmd {
++    __u32 event; /* Input: EVENT_POST_FS_DATA, EVENT_BOOT_COMPLETED, etc. */
++};
++
++struct ksu_set_sepolicy_cmd {
++    __u64 data_len; /* Input: bytes of serialized command payload */
++    __aligned_u64 data; /* Input: pointer to serialized payload */
++};
++
++struct ksu_sepolicy_cmd_hdr {
++    __u32 cmd; /* Input: command type, CMD_* */
++    __u32 subcmd; /* Input: command subtype */
++};
++/*
++ * After each ksu_sepolicy_cmd_hdr, command arguments are encoded sequentially as:
++ * [u32 len][len bytes][\0], where len excludes the trailing '\0'.
++ * len == 0 represents ALL.
++ * Argument count is derived from cmd:
++ * KSU_SEPOLICY_CMD_NORMAL_PERM=4, KSU_SEPOLICY_CMD_XPERM=5,
++ * KSU_SEPOLICY_CMD_TYPE_STATE=1, KSU_SEPOLICY_CMD_TYPE=2,
++ * KSU_SEPOLICY_CMD_TYPE_ATTR=2, KSU_SEPOLICY_CMD_ATTR=1,
++ * KSU_SEPOLICY_CMD_TYPE_TRANSITION=5, KSU_SEPOLICY_CMD_TYPE_CHANGE=4,
++ * KSU_SEPOLICY_CMD_GENFSCON=3.
++ */
++
++struct ksu_check_safemode_cmd {
++    __u8 in_safe_mode; /* Output: true if in safe mode, false otherwise */
++};
++
++/* deprecated */
++struct ksu_get_allow_list_cmd {
++    __u32 uids[128]; /* Output: array of allowed/denied UIDs */
++    __u32 count; /* Output: number of UIDs in array */
++    __u8 allow; /* Input: true for allow list, false for deny list */
++};
++
++struct ksu_new_get_allow_list_cmd {
++    __u16 count; /* Input / Output: number of UIDs in array */
++    __u16 total_count; /* Output: total number of UIDs in requested list */
++    __u32 uids[0]; /* Output: array of allowed/denied UIDs */
++};
++
++struct ksu_uid_granted_root_cmd {
++    __u32 uid; /* Input: target UID to check */
++    __u8 granted; /* Output: true if granted, false otherwise */
++};
++
++struct ksu_uid_should_umount_cmd {
++    __u32 uid; /* Input: target UID to check */
++    __u8 should_umount; /* Output: true if should umount, false otherwise */
++};
++
++struct ksu_get_manager_appid_cmd {
++    __u32 appid; /* Output: manager app id */
++};
++
++struct ksu_get_app_profile_cmd {
++    struct app_profile profile; /* Input/Output: app profile structure */
++};
++
++struct ksu_set_app_profile_cmd {
++    struct app_profile profile; /* Input: app profile structure */
++};
++
++struct ksu_get_feature_cmd {
++    __u32 feature_id; /* Input: feature ID (enum ksu_feature_id) */
++    __u64 value; /* Output: feature value/state */
++    __u8 supported; /* Output: KSU_FEATURE_FLAG_* bits, 0 if feature is not supported */
++};
++
++#define KSU_FEATURE_FLAG_SUPPORTED (1 << 0)
++/* Value is forced by boot config (force_feature param), SET_FEATURE is refused */
++#define KSU_FEATURE_FLAG_FORCED (1 << 1)
++
++struct ksu_set_feature_cmd {
++    __u32 feature_id; /* Input: feature ID (enum ksu_feature_id) */
++    __u64 value; /* Input: feature value/state to set */
++};
++
++struct ksu_get_wrapper_fd_cmd {
++    __u32 fd; /* Input: userspace fd */
++    __u32 flags; /* Input: flags of userspace fd */
++};
++
++struct ksu_manage_mark_cmd {
++    __u32 operation; /* Input: KSU_MARK_* */
++    __s32 pid; /* Input: target pid (0 for all processes) */
++    __u32 result; /* Output: for get operation - mark status or reg_count */
++};
++
++static const __u32 KSU_MARK_GET = 1;
++static const __u32 KSU_MARK_MARK = 2;
++static const __u32 KSU_MARK_UNMARK = 3;
++static const __u32 KSU_MARK_REFRESH = 4;
++
++struct ksu_nuke_ext4_sysfs_cmd {
++    __aligned_u64 arg; /* Input: mnt pointer */
++};
++
++struct ksu_add_try_umount_cmd {
++    __aligned_u64 arg; /* char ptr, this is the mountpoint */
++    __u32 flags; /* this is the flag we use for it */
++    __u8 mode; /* denotes what to do with it 0:wipe_list 1:add_to_list 2:delete_entry */
++};
++
++static const __u8 KSU_UMOUNT_WIPE = 0; /* ignore everything and wipe list */
++static const __u8 KSU_UMOUNT_ADD = 1; /* add entry (path + flags) */
++static const __u8 KSU_UMOUNT_DEL = 2; /* delete entry, strcmp */
++
++struct ksu_get_sulog_fd_cmd {
++    __u32 flags; /* Input: reserved for future use, must be 0 */
++};
++
++/*
++ * Batch kernel image symbol lookup. Returns the number of symbols found; the
++ * address of a symbol that does not exist in the running kernel is set to 0.
++ * Matches like ksuinit's /proc/kallsyms walk: a kernel symbol name is cut at
++ * its first '$', else at ".llvm.", and the first match in kallsyms order wins.
++ * Module symbols are never returned.
++ */
++struct ksu_lookup_symbols_cmd {
++    __aligned_u64 names; /* Input: user pointer to `count` user pointers to null-terminated names */
++    __aligned_u64 addrs; /* Output: user pointer to `count` __u64 symbol addresses */
++    __u32 count; /* Input: number of symbols, at most KSU_LOOKUP_SYMBOLS_MAX */
++    __u32 flags; /* Input: reserved for future use, must be 0 */
++};
++
++static const __u32 KSU_LOOKUP_SYMBOLS_MAX = 1024;
++
++
++// Other command structures
++struct ksu_get_full_version_cmd {
++    char version_full[255]; // Output: full version string
++};
++
++struct ksu_hook_type_cmd {
++    char hook_type[32]; // Output: hook type string
++};
++
++struct ksu_set_spoof_version_cmd {
++    __u8 release[65]; /* Input: e.g., "5.10.115-android12-9-g00000000" */
++    __u8 version[65]; /* Input: e.g., "#1 SMP PREEMPT Thu Jan 1 00:00:00 UTC 2026" */
++};
++
++/* IOCTL command definitions */
++static const __u32 KSU_IOCTL_GRANT_ROOT = _IOC(_IOC_NONE, 'K', 1, 0);
++static const __u32 KSU_IOCTL_GET_INFO = _IOR('K', 2, struct ksu_get_info_cmd);
++/* deprecated */
++static const __u32 KSU_IOCTL_GET_INFO_LEGACY = _IOC(_IOC_READ, 'K', 2, 0);
++static const __u32 KSU_IOCTL_REPORT_EVENT = _IOC(_IOC_WRITE, 'K', 3, 0);
++static const __u32 KSU_IOCTL_SET_SEPOLICY = _IOC(_IOC_READ | _IOC_WRITE, 'K', 4, 0);
++static const __u32 KSU_IOCTL_CHECK_SAFEMODE = _IOC(_IOC_READ, 'K', 5, 0);
++/* deprecated */
++static const __u32 KSU_IOCTL_GET_ALLOW_LIST = _IOC(_IOC_READ | _IOC_WRITE, 'K', 6, 0);
++/* deprecated */
++static const __u32 KSU_IOCTL_GET_DENY_LIST = _IOC(_IOC_READ | _IOC_WRITE, 'K', 7, 0);
++static const __u32 KSU_IOCTL_NEW_GET_ALLOW_LIST = _IOWR('K', 6, struct ksu_new_get_allow_list_cmd);
++static const __u32 KSU_IOCTL_NEW_GET_DENY_LIST = _IOWR('K', 7, struct ksu_new_get_allow_list_cmd);
++static const __u32 KSU_IOCTL_UID_GRANTED_ROOT = _IOC(_IOC_READ | _IOC_WRITE, 'K', 8, 0);
++static const __u32 KSU_IOCTL_UID_SHOULD_UMOUNT = _IOC(_IOC_READ | _IOC_WRITE, 'K', 9, 0);
++static const __u32 KSU_IOCTL_GET_MANAGER_APPID = _IOC(_IOC_READ, 'K', 10, 0);
++static const __u32 KSU_IOCTL_GET_APP_PROFILE = _IOC(_IOC_READ | _IOC_WRITE, 'K', 11, 0);
++static const __u32 KSU_IOCTL_SET_APP_PROFILE = _IOC(_IOC_WRITE, 'K', 12, 0);
++static const __u32 KSU_IOCTL_GET_FEATURE = _IOC(_IOC_READ | _IOC_WRITE, 'K', 13, 0);
++static const __u32 KSU_IOCTL_SET_FEATURE = _IOC(_IOC_WRITE, 'K', 14, 0);
++static const __u32 KSU_IOCTL_GET_WRAPPER_FD = _IOC(_IOC_WRITE, 'K', 15, 0);
++static const __u32 KSU_IOCTL_MANAGE_MARK = _IOC(_IOC_READ | _IOC_WRITE, 'K', 16, 0);
++static const __u32 KSU_IOCTL_NUKE_EXT4_SYSFS = _IOC(_IOC_WRITE, 'K', 17, 0);
++static const __u32 KSU_IOCTL_ADD_TRY_UMOUNT = _IOC(_IOC_WRITE, 'K', 18, 0);
++static const __u32 KSU_IOCTL_SET_INIT_PGRP = _IO('K', 19);
++static const __u32 KSU_IOCTL_GET_SULOG_FD = _IOW('K', 20, struct ksu_get_sulog_fd_cmd);
++static const __u32 KSU_IOCTL_DISABLE_ESCAPE_TO_ROOT = _IO('K', 21);
++static const __u32 KSU_IOCTL_LOOKUP_SYMBOLS = _IOW('K', 22, struct ksu_lookup_symbols_cmd);
++// Other IOCTL command definitions
++static const __u32 KSU_IOCTL_GET_FULL_VERSION = _IOC(_IOC_READ, 'K', 100, 0);
++static const __u32 KSU_IOCTL_HOOK_TYPE = _IOC(_IOC_READ, 'K', 101, 0);
++static const __u32 KSU_IOCTL_SET_SPOOF_VERSION = _IOC(_IOC_WRITE, 'K', 102, 0);
++
++#endif
+diff -ruN a/include/util.h b/include/util.h
+--- a/include/util.h	2026-11-16 01:07:05.000000000 +0800
++++ b/include/util.h	2026-12-21 22:40:06.000000000 +0800
+@@ -11,6 +11,93 @@
+ #include <linux/ptrace.h>
+ #include <linux/uaccess.h>
+ 
++
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
++/* 5.4 backports of the nofault helpers from Linux 5.8 mm/maccess.c */
++static __always_inline long ksu_copy_from_user_nofault(void *dst,
++                                                       const void __user *src,
++                                                       size_t size)
++{
++    mm_segment_t old_fs = get_fs();
++    set_fs(USER_DS);
++    pagefault_disable();
++    long ret = __copy_from_user_inatomic(dst, src, size);
++    pagefault_enable();
++    set_fs(old_fs);
++    return ret ? -EFAULT : 0;
++}
++#define copy_from_user_nofault ksu_copy_from_user_nofault
++
++static __always_inline long ksu_copy_to_user_nofault(void __user *dst,
++                                                     const void *src,
++                                                     size_t size)
++{
++    mm_segment_t old_fs = get_fs();
++    set_fs(USER_DS);
++    pagefault_disable();
++    long ret = __copy_to_user_inatomic(dst, src, size);
++    pagefault_enable();
++    set_fs(old_fs);
++    return ret ? -EFAULT : 0;
++}
++#define copy_to_user_nofault ksu_copy_to_user_nofault
++
++static __always_inline long ksu_strncpy_from_user_nofault(char *dst,
++                                                           const void __user *unsafe_addr,
++                                                           long count)
++{
++    mm_segment_t old_fs = get_fs();
++    long ret;
++
++    if (unlikely(count <= 0))
++        return 0;
++
++    set_fs(USER_DS);
++    pagefault_disable();
++    ret = strncpy_from_user(dst, unsafe_addr, count);
++    pagefault_enable();
++    set_fs(old_fs);
++
++    if (ret >= count) {
++        ret = count;
++        dst[ret - 1] = '\0';
++    } else if (ret > 0) {
++        ret++;
++    }
++    return ret;
++}
++#define strncpy_from_user_nofault ksu_strncpy_from_user_nofault
++
++static __always_inline long copy_from_kernel_nofault_compat(void *dst,
++                                                           const void *src,
++                                                           size_t size)
++{
++    mm_segment_t old_fs = get_fs();
++    set_fs(KERNEL_DS);
++    pagefault_disable();
++    long ret = __copy_from_user_inatomic(dst, (__force const void __user *)src, size);
++    pagefault_enable();
++    set_fs(old_fs);
++    return ret ? -EFAULT : 0;
++}
++#define copy_from_kernel_nofault copy_from_kernel_nofault_compat
++
++static __always_inline long copy_to_kernel_nofault_compat(void *dst,
++                                                         const void *src,
++                                                         size_t size)
++{
++    mm_segment_t old_fs = get_fs();
++    set_fs(KERNEL_DS);
++    pagefault_disable();
++    long ret = __copy_to_user_inatomic((__force void __user *)dst, src, size);
++    pagefault_enable();
++    set_fs(old_fs);
++    return ret ? -EFAULT : 0;
++}
++#define copy_to_kernel_nofault copy_to_kernel_nofault_compat
++#endif
++
++
+ #include "arch.h"
+ 
+ #if defined(__aarch64__)
+diff -ruN a/infra/file_wrapper.c b/infra/file_wrapper.c
+--- a/infra/file_wrapper.c	2026-11-16 01:07:05.000000000 +0800
++++ b/infra/file_wrapper.c	2026-12-21 22:28:51.000000000 +0800
+@@ -437,6 +437,15 @@
+ // Borrow kernel's anon_inode_mnt, so that we don't need to mount one by ourselves.
+ static struct vfsmount *anon_inode_mnt __read_mostly;
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 5, 0)
++static inline int security_inode_init_security_anon(struct inode *inode,
++                                                    const struct qstr *name,
++                                                    const struct inode *context_inode)
++{
++    return 0;
++}
++#endif
++
+ static struct inode *ksu_anon_inode_make_secure_inode(const char *name, const struct inode *context_inode)
+ {
+     struct inode *inode;
+diff -ruN a/infra/seccomp_cache.c b/infra/seccomp_cache.c
+--- a/infra/seccomp_cache.c	2026-11-16 01:07:05.000000000 +0800
++++ b/infra/seccomp_cache.c	2026-12-21 22:29:49.000000000 +0800
+@@ -8,6 +8,7 @@
+ #include "klog.h" // IWYU pragma: keep
+ #include "infra/seccomp_cache.h"
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+ struct action_cache {
+     DECLARE_BITMAP(allow_native, SECCOMP_ARCH_NATIVE_NR);
+ #ifdef SECCOMP_ARCH_COMPAT
+@@ -63,3 +64,18 @@
+     }
+ #endif
+ }
++
++#else
++/* Linux 5.4 has no seccomp action cache; these helpers must be no-ops. */
++void ksu_seccomp_clear_cache(struct seccomp_filter *filter, int nr)
++{
++    (void)filter;
++    (void)nr;
++}
++
++void ksu_seccomp_allow_cache(struct seccomp_filter *filter, int nr)
++{
++    (void)filter;
++    (void)nr;
++}
++#endif
+diff -ruN a/infra/su_mount_ns.c b/infra/su_mount_ns.c
+--- a/infra/su_mount_ns.c	2026-11-16 01:07:05.000000000 +0800
++++ b/infra/su_mount_ns.c	2026-12-21 22:43:50.000000000 +0800
+@@ -21,8 +21,37 @@
+ #include "infra/su_mount_ns.h"
+ #include "util.h"
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+ extern int path_mount(const char *dev_name, struct path *path, const char *type_page, unsigned long flags,
+                       void *data_page);
++#else
++static int ksu_path_mount(const char *dev_name, struct path *path, const char *type_page, unsigned long flags,
++                          void *data_page)
++{
++    char *buf = kmalloc(PATH_MAX, GFP_KERNEL);
++    char *realpath;
++    mm_segment_t old_fs;
++    long ret;
++
++    if (!buf)
++        return -ENOMEM;
++
++    realpath = d_path(path, buf, PATH_MAX);
++    if (IS_ERR(realpath)) {
++        ret = PTR_ERR(realpath);
++        kfree(buf);
++        return (int)ret;
++    }
++
++    old_fs = get_fs();
++    set_fs(KERNEL_DS);
++    ret = do_mount(dev_name, (const char __user *)realpath, type_page, flags, data_page);
++    set_fs(old_fs);
++    kfree(buf);
++    return (int)ret;
++}
++#define path_mount ksu_path_mount
++#endif
+ 
+ // global mode , need CAP_SYS_ADMIN and CAP_SYS_CHROOT to perform setns
+ static void ksu_mnt_ns_global(void)
+diff -ruN a/kernel_compat.h b/kernel_compat.h
+--- a/kernel_compat.h	2026-11-16 01:07:05.000000000 +0800
++++ b/kernel_compat.h	2026-12-21 22:25:49.000000000 +0800
+@@ -21,4 +21,48 @@
+     return copy_from_user(to, from, count);
+ }
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
++/* 5.4 backports of the nofault helpers from Linux 5.8 mm/maccess.c */
++static __always_inline long ksu_copy_from_user_nofault(void *dst,
++                                                       const void __user *src,
++                                                       size_t size)
++{
++    mm_segment_t old_fs = get_fs();
++    set_fs(USER_DS);
++    pagefault_disable();
++    long ret = __copy_from_user_inatomic(dst, src, size);
++    pagefault_enable();
++    set_fs(old_fs);
++    return ret ? -EFAULT : 0;
++}
++#define copy_from_user_nofault ksu_copy_from_user_nofault
++
++static __always_inline long ksu_strncpy_from_user_nofault(char *dst,
++                                                           const void __user *unsafe_addr,
++                                                           long count)
++{
++    mm_segment_t old_fs = get_fs();
++    long ret;
++
++    if (unlikely(count <= 0))
++        return 0;
++
++    set_fs(USER_DS);
++    pagefault_disable();
++    ret = strncpy_from_user(dst, unsafe_addr, count);
++    pagefault_enable();
++    set_fs(old_fs);
++
++    if (ret >= count) {
++        ret = count;
++        dst[ret - 1] = '\0';
++    } else if (ret > 0) {
++        ret++;
++    }
++    return ret;
++}
++#define strncpy_from_user_nofault ksu_strncpy_from_user_nofault
++#endif
++
++
+ #endif
+diff -ruN a/manager/pkg_observer.c b/manager/pkg_observer.c
+--- a/manager/pkg_observer.c	2026-11-16 01:07:05.000000000 +0800
++++ b/manager/pkg_observer.c	2026-12-21 22:30:18.000000000 +0800
+@@ -76,9 +76,27 @@
+     return 0;
+ }
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
++static int ksu_handle_event(struct fsnotify_group *group, struct inode *inode,
++                            u32 mask, const void *data, int data_type,
++                            const struct qstr *file_name, u32 cookie,
++                            struct fsnotify_iter_info *iter_info)
++{
++    (void)group;
++    (void)data;
++    (void)data_type;
++    (void)iter_info;
++    return ksu_handle_inode_event(NULL, mask, inode, NULL, file_name, cookie);
++}
++
++static const struct fsnotify_ops ksu_ops = {
++    .handle_event = ksu_handle_event,
++};
++#else
+ static const struct fsnotify_ops ksu_ops = {
+     .handle_inode_event = ksu_handle_inode_event,
+ };
++#endif
+ 
+ static int add_mark_on_inode(struct inode *inode, u32 mask, struct fsnotify_mark **out)
+ {
+diff -ruN a/policy/allowlist.c b/policy/allowlist.c
+--- a/policy/allowlist.c	2026-11-16 01:07:05.000000000 +0800
++++ b/policy/allowlist.c	2026-12-21 22:30:37.000000000 +0800
+@@ -3,6 +3,7 @@
+ #include <linux/rculist.h>
+ #include <linux/mutex.h>
+ #include <linux/task_work.h>
++#include <linux/sched/task.h>
+ #include <linux/capability.h>
+ #include <linux/compiler.h>
+ #include <linux/fs.h>
+@@ -26,6 +27,10 @@
+ #include "infra/su_mount_ns.h"
+ #include "feature/shell_su_adb_only.h"
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0) && !defined(TWA_RESUME)
++#define TWA_RESUME true
++#endif
++
+ #define FILE_MAGIC 0x7f4b5355 // ' KSU', u32
+ #define FILE_FORMAT_VERSION 4 // u32
+ 
+diff -ruN a/policy/app_profile.c b/policy/app_profile.c
+--- a/policy/app_profile.c	2026-11-16 01:07:05.000000000 +0800
++++ b/policy/app_profile.c	2026-12-21 23:06:58.000000000 +0800
+@@ -81,6 +81,13 @@
+ 
+ static void disable_seccomp(void)
+ {
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
++    spin_lock_irq(&current->sighand->siglock);
++    clear_thread_flag(TIF_SECCOMP);
++    current->seccomp.mode = 0;
++    smp_mb();
++    spin_unlock_irq(&current->sighand->siglock);
++#else
+     struct task_struct *fake;
+ 
+     fake = kmalloc(sizeof(*fake), GFP_KERNEL);
+@@ -103,7 +110,9 @@
+ 
+     current->seccomp.mode = 0;
+     current->seccomp.filter = NULL;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+     atomic_set(&current->seccomp.filter_count, 0);
++#endif
+     spin_unlock_irq(&current->sighand->siglock);
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
+@@ -122,6 +131,7 @@
+ 
+     seccomp_filter_release(fake);
+     kfree(fake);
++#endif
+ }
+ 
+ int escape_with_root_profile(void)
+diff -ruN a/runtime/ksud_integration.c b/runtime/ksud_integration.c
+--- a/runtime/ksud_integration.c	2026-11-16 01:07:05.000000000 +0800
++++ b/runtime/ksud_integration.c	2026-12-21 22:40:06.000000000 +0800
+@@ -23,6 +23,7 @@
+ #include "arch.h"
+ #include "klog.h" // IWYU pragma: keep
+ #include "ksu.h"
++#include "util.h"
+ #include "runtime/ksud.h"
+ #include "runtime/ksud_boot.h"
+ #include "policy/feature.h"
+diff -ruN a/selinux/rules.c b/selinux/rules.c
+--- a/selinux/rules.c	2026-11-16 01:07:05.000000000 +0800
++++ b/selinux/rules.c	2026-12-21 22:40:06.000000000 +0800
+@@ -6,6 +6,9 @@
+ #include <linux/lockdep.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
++#include <linux/stop_machine.h>
++#include <linux/sched.h>
++#include <linux/cpumask.h>
+ 
+ #include "uapi/selinux.h"
+ #include "klog.h" // IWYU pragma: keep
+@@ -17,7 +20,9 @@
+ 
+ struct selinux_policy *backup_sepolicy;
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+ #define SELINUX_POLICY_INSTEAD_SELINUX_SS
++#endif
+ 
+ #define ALL NULL
+ 
+@@ -42,6 +47,119 @@
+     selinux_xfrm_notify_policyload();
+ }
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
++static struct policydb *ksu_get_policydb(void)
++{
++    return &selinux_state.ss->policydb;
++}
++
++static rwlock_t *ksu_get_policy_rwlock(void)
++{
++    return &selinux_state.ss->policy_rwlock;
++}
++
++static u32 ksu_get_latest_granting_inc(void)
++{
++    selinux_state.ss->latest_granting++;
++    return selinux_state.ss->latest_granting;
++}
++
++static int apply_kernelsu_rules_fn(void *ptr)
++{
++    struct policydb *db = (struct policydb *)ptr;
++
++    ksu_type(db, KERNEL_SU_DOMAIN, "domain");
++    ksu_permissive(db, KERNEL_SU_DOMAIN);
++    ksu_typeattribute(db, KERNEL_SU_DOMAIN, "mlstrustedsubject");
++    ksu_typeattribute(db, KERNEL_SU_DOMAIN, "netdomain");
++    ksu_typeattribute(db, KERNEL_SU_DOMAIN, "bluetoothdomain");
++
++    ksu_type(db, KERNEL_SU_FILE, "file_type");
++    ksu_typeattribute(db, KERNEL_SU_FILE, "mlstrustedobject");
++    ksu_allow(db, "domain", KERNEL_SU_FILE, ALL, ALL);
++
++    ksu_allow(db, KERNEL_SU_DOMAIN, ALL, ALL, ALL);
++
++    if (db->policyvers >= POLICYDB_VERSION_XPERMS_IOCTL) {
++        ksu_allowxperm(db, KERNEL_SU_DOMAIN, ALL, "blk_file", ALL);
++        ksu_allowxperm(db, KERNEL_SU_DOMAIN, ALL, "fifo_file", ALL);
++        ksu_allowxperm(db, KERNEL_SU_DOMAIN, ALL, "chr_file", ALL);
++        ksu_allowxperm(db, KERNEL_SU_DOMAIN, ALL, "file", ALL);
++    }
++
++    ksu_allow(db, "init", KERNEL_SU_DOMAIN, ALL, ALL);
++
++    ksu_allow(db, "servicemanager", KERNEL_SU_DOMAIN, "dir", "search");
++    ksu_allow(db, "servicemanager", KERNEL_SU_DOMAIN, "dir", "read");
++    ksu_allow(db, "servicemanager", KERNEL_SU_DOMAIN, "file", "open");
++    ksu_allow(db, "servicemanager", KERNEL_SU_DOMAIN, "file", "read");
++    ksu_allow(db, "servicemanager", KERNEL_SU_DOMAIN, "process", "getattr");
++    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "process", "sigchld");
++
++    ksu_allow(db, "logd", KERNEL_SU_DOMAIN, "dir", "search");
++    ksu_allow(db, "logd", KERNEL_SU_DOMAIN, "file", "read");
++    ksu_allow(db, "logd", KERNEL_SU_DOMAIN, "file", "open");
++    ksu_allow(db, "logd", KERNEL_SU_DOMAIN, "file", "getattr");
++
++    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "fd", "use");
++    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "fifo_file", "write");
++    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "fifo_file", "read");
++    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "fifo_file", "open");
++    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "fifo_file", "getattr");
++    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "unix_stream_socket", "read");
++    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "unix_stream_socket", "write");
++    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "unix_stream_socket", "connectto");
++    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "unix_stream_socket", "getopt");
++    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "unix_stream_socket", "getattr");
++
++    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "memfd_file", "execute");
++    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "memfd_file", "getattr");
++    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "memfd_file", "map");
++    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "memfd_file", "read");
++    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "memfd_file", "write");
++
++    ksu_allow(db, "hwservicemanager", KERNEL_SU_DOMAIN, "dir", "search");
++    ksu_allow(db, "hwservicemanager", KERNEL_SU_DOMAIN, "file", "read");
++    ksu_allow(db, "hwservicemanager", KERNEL_SU_DOMAIN, "file", "open");
++    ksu_allow(db, "hwservicemanager", KERNEL_SU_DOMAIN, "process", "getattr");
++
++    ksu_allow(db, "domain", KERNEL_SU_DOMAIN, "binder", ALL);
++
++    ksu_allow(db, "system_server", KERNEL_SU_DOMAIN, "process", "getpgid");
++    ksu_allow(db, "system_server", KERNEL_SU_DOMAIN, "process", "sigkill");
++
++    return 0;
++}
++
++void apply_kernelsu_rules()
++{
++    struct policydb *db;
++    rwlock_t *lock;
++
++    if (!getenforce()) {
++        pr_info("SELinux permissive or disabled, apply rules!\n");
++    }
++
++    db = ksu_get_policydb();
++    lock = ksu_get_policy_rwlock();
++    if (!lock) {
++        stop_machine(apply_kernelsu_rules_fn, (void *)db, NULL);
++    } else {
++        set_cpus_allowed_ptr(current, cpumask_of(raw_smp_processor_id()));
++        write_lock(lock);
++        preempt_enable();
++
++        apply_kernelsu_rules_fn((void *)db);
++
++        preempt_disable();
++        write_unlock(lock);
++        set_cpus_allowed_ptr(current, cpu_online_mask);
++    }
++
++    smp_mb();
++    reset_avc_cache(ksu_get_latest_granting_inc());
++}
++#else
+ void apply_kernelsu_rules()
+ {
+     struct selinux_policy *pol, *old_pol;
+@@ -168,6 +286,7 @@
+ out_unlock:
+     mutex_unlock(&selinux_state.policy_mutex);
+ }
++#endif
+ 
+ #define KSU_SEPOLICY_MAX_BATCH_SIZE (8U * 1024U * 1024U)
+ #define KSU_SEPOLICY_MAX_ARGS 5
+@@ -434,6 +553,7 @@
+     }
+ }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+ int handle_sepolicy(void __user *user_data, u64 data_len)
+ {
+     struct selinux_policy *pol, *old_pol;
+@@ -540,3 +660,126 @@
+ 
+     return ret;
+ }
++#else
++struct ksu_handle_sepolicy_args {
++    int *success_cmd_count;
++    u8 *payload;
++    u64 data_len;
++};
++
++static int handle_sepolicy_fn(void *data)
++{
++    struct sepol_batch_cursor cursor;
++    int ret = 0;
++    u32 cmd_index = 0;
++    int success_cmd_count = 0;
++    struct policydb *db = ksu_get_policydb();
++    struct ksu_handle_sepolicy_args *ctx = (struct ksu_handle_sepolicy_args *)data;
++
++    cursor.cur = ctx->payload;
++    cursor.end = ctx->payload + (size_t)ctx->data_len;
++
++    while (cursor.cur < cursor.end) {
++        struct sepol_data header;
++        const char *args[KSU_SEPOLICY_MAX_ARGS] = { 0 };
++        int expected_argc;
++        u32 arg_index;
++
++        ret = sepol_read_cmd_header(&cursor, &header);
++        if (ret < 0) {
++            pr_err("sepol: failed to read cmd header #%u.\n", cmd_index);
++            goto out;
++        }
++
++        expected_argc = sepol_expected_argc(header.cmd);
++        if (expected_argc < 0 || expected_argc > KSU_SEPOLICY_MAX_ARGS) {
++            ret = -EINVAL;
++            pr_err("sepol: invalid cmd header #%u.\n", cmd_index);
++            goto out;
++        }
++
++        for (arg_index = 0; arg_index < (u32)expected_argc; arg_index++) {
++            ret = sepol_read_string(&cursor, &args[arg_index]);
++            if (ret < 0) {
++                pr_err("sepol: failed to read cmd #%u arg #%u.\n", cmd_index, arg_index);
++                goto out;
++            }
++        }
++
++        ret = apply_one_sepolicy_cmd(db, &header, args);
++        if (ret < 0) {
++            pr_err("sepol: cmd #%u failed, cmd=%u subcmd=%u.\n", cmd_index, header.cmd, header.subcmd);
++        } else {
++            success_cmd_count++;
++        }
++        cmd_index++;
++    }
++    ret = 0;
++
++out:
++    *ctx->success_cmd_count = success_cmd_count;
++    return ret;
++}
++
++int handle_sepolicy(void __user *user_data, u64 data_len)
++{
++    u8 *payload;
++    int ret = 0;
++    int success_cmd_count = 0;
++    struct ksu_handle_sepolicy_args ctx;
++    rwlock_t *lock;
++
++    if (!user_data || !data_len) {
++        return -EINVAL;
++    }
++
++    if (data_len > KSU_SEPOLICY_MAX_BATCH_SIZE) {
++        return -E2BIG;
++    }
++
++    payload = kvmalloc((size_t)data_len, GFP_KERNEL);
++    if (!payload) {
++        return -ENOMEM;
++    }
++
++    if (copy_from_user(payload, user_data, (size_t)data_len)) {
++        ret = -EFAULT;
++        goto out_free;
++    }
++
++    if (!getenforce()) {
++        pr_info("SELinux permissive or disabled when handle policy!\n");
++    }
++
++    ctx.success_cmd_count = &success_cmd_count;
++    ctx.payload = payload;
++    ctx.data_len = data_len;
++
++    lock = ksu_get_policy_rwlock();
++    if (!lock) {
++        ret = stop_machine(handle_sepolicy_fn, (void *)&ctx, NULL);
++    } else {
++        set_cpus_allowed_ptr(current, cpumask_of(raw_smp_processor_id()));
++        write_lock(lock);
++        preempt_enable();
++
++        ret = handle_sepolicy_fn((void *)&ctx);
++
++        preempt_disable();
++        write_unlock(lock);
++        set_cpus_allowed_ptr(current, cpu_online_mask);
++    }
++
++    if (ret) {
++        goto out_free;
++    }
++
++    smp_mb();
++    reset_avc_cache(ksu_get_latest_granting_inc());
++    ret = success_cmd_count;
++
++out_free:
++    kvfree(payload);
++    return ret;
++}
++#endif
+diff -ruN a/selinux/sepolicy.c b/selinux/sepolicy.c
+--- a/selinux/sepolicy.c	2026-11-16 01:07:05.000000000 +0800
++++ b/selinux/sepolicy.c	2026-12-21 22:40:06.000000000 +0800
+@@ -547,7 +547,6 @@
+ {
+     struct type_datum *src, *tgt, *def;
+     struct class_datum *cls;
+-    struct filename_trans_key *new_key = NULL;
+     int rc;
+ 
+     src = symtab_search(&db->p_types, s);
+@@ -571,6 +570,8 @@
+         return false;
+     }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)
++    struct filename_trans_key *new_key = NULL;
+     struct filename_trans_key key;
+     key.ttype = tgt->value;
+     key.tclass = cls->value;
+@@ -619,6 +620,44 @@
+ 
+     db->compat_filename_trans_count++;
+     return ebitmap_set_bit(&trans->stypes, src->value - 1, 1) == 0;
++#else
++    struct filename_trans *new_key = NULL;
++    struct filename_trans key = { 0 };
++    key.stype = src->value;
++    key.ttype = tgt->value;
++    key.tclass = cls->value;
++    key.name = (char *)o;
++
++    struct filename_trans_datum *trans = hashtab_search(db->filename_trans, &key);
++    if (trans != NULL) {
++        trans->otype = def->value;
++        return true;
++    }
++
++    trans = (struct filename_trans_datum *)kcalloc(1, sizeof(*trans), GFP_KERNEL);
++    if (!trans) {
++        pr_err("add_filename_trans: alloc filename_trans_datum failed\n");
++        goto out;
++    }
++    new_key = (struct filename_trans *)kzalloc(sizeof(*new_key), GFP_KERNEL);
++    if (!new_key) {
++        pr_err("add_filename_trans: alloc filename_trans failed\n");
++        goto free_trans;
++    }
++    *new_key = key;
++    new_key->name = kstrdup(key.name, GFP_KERNEL);
++    if (!new_key->name) {
++        pr_err("add_filename_trans: kstrdup name failed\n");
++        goto free_key;
++    }
++    trans->otype = def->value;
++    rc = hashtab_insert(db->filename_trans, new_key, trans);
++    if (rc) {
++        pr_err("add_filename_trans: hashtab_insert failed: %d\n", rc);
++        goto free_name;
++    }
++    return ebitmap_set_bit(&db->filename_trans_ttypes, tgt->value, 1) == 0;
++#endif
+ 
+ free_name:
+     kfree(new_key->name);
+@@ -946,6 +985,7 @@
+ }
+ 
+ // ======== sepolicy ========
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+ 
+ void ksu_destroy_sepolicy(struct selinux_policy *pol)
+ {
+@@ -1032,3 +1072,4 @@
+ 
+     return ERR_PTR(ret);
+ }
++#endif
+diff -ruN a/sulog/event.c b/sulog/event.c
+--- a/sulog/event.c	2026-11-16 01:07:05.000000000 +0800
++++ b/sulog/event.c	2026-12-21 22:40:45.000000000 +0800
+@@ -2,7 +2,12 @@
+ #include <linux/compat.h>
+ #include <linux/cred.h>
+ #include <linux/gfp.h>
++#include <linux/version.h>
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+ #include <linux/minmax.h>
++#else
++#include <linux/kernel.h>
++#endif
+ #include <linux/overflow.h>
+ #include <linux/sched/signal.h>
+ #include <linux/slab.h>
+@@ -17,6 +22,7 @@
+ #include "feature/sulog.h"
+ #include "infra/event_queue.h"
+ #include "klog.h" // IWYU pragma: keep
++#include "util.h"
+ #include "sulog/event.h"
+ 
+ #define KSU_SULOG_MAX_QUEUED 256U
+diff -ruN a/supercall/dispatch.c b/supercall/dispatch.c
+--- a/supercall/dispatch.c	2026-11-16 01:07:05.000000000 +0800
++++ b/supercall/dispatch.c	2026-12-21 22:40:06.000000000 +0800
+@@ -1,3 +1,5 @@
++#include <linux/sched/task.h>
++#include <linux/sched/signal.h>
+ #include <linux/capability.h>
+ #include <linux/cred.h>
+ #include <linux/kallsyms.h>
+diff -ruN a/supercall/supercall.c b/supercall/supercall.c
+--- a/supercall/supercall.c	2026-11-16 01:07:05.000000000 +0800
++++ b/supercall/supercall.c	2026-12-21 22:40:06.000000000 +0800
+@@ -8,6 +8,12 @@
+ #include <linux/slab.h>
+ #include <linux/syscalls.h>
+ #include <linux/task_work.h>
++#include <linux/version.h>
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
++#ifndef TWA_RESUME
++#define TWA_RESUME true
++#endif
++#endif
+ #include <linux/uaccess.h>
+ #include <linux/version.h>
+ 

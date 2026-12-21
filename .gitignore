@@ -1,0 +1,33 @@
+# Release staging & prebuilt binaries
+release_staging/
+*.ko
+*.apk
+*.jks
+*.keystore
+*.idsig
+*.img
+*.elf
+*.bin
+*.cpio
+*.deb
+*.exe
+*.tar
+*.tar.*
+*.zip
+renoir_probe
+absloader
+
+# Build outputs & logs
+*.o
+*.o.tmp
+.*.cmd
+*.mod
+*.mod.c
+*.mod.o
+*.order
+*.log
+build/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
