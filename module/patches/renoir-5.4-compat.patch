@@ -1,6 +1,6 @@
 diff -ruN a/Kbuild b/Kbuild
---- a/Kbuild	2026-11-16 01:07:05.000000000 +0800
-+++ b/Kbuild	2026-12-21 22:20:49.000000000 +0800
+--- a/Kbuild
++++ b/Kbuild
 @@ -115,7 +115,7 @@
  ifneq ($(KBUILD_EXTMOD),)
  # 6.18 exports the external module source as srcroot when M/MO are used.
@@ -31,8 +31,20 @@ diff -ruN a/Kbuild b/Kbuild
  KSU_VERSION     := $(if $(LOCAL_COUNT),$(shell expr $(VERSION_BASE) + $(LOCAL_COUNT) - $(VERSION_OFFSET)),$(VERSION_BASE))
  VERSION_TAG     := $(or $(KSU_GITHUB_VER),$(git_latest_tag),3.0.0)
 diff -ruN a/core/init.c b/core/init.c
---- a/core/init.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/core/init.c	2026-12-21 22:40:06.000000000 +0800
+--- a/core/init.c
++++ b/core/init.c
+@@ -66,9 +66,9 @@
+ 
+ __attribute__((naked)) int __init kernelsu_init_early(void)
+ {
+-    asm("mov x19, x30;\n"
++    asm("stp x19, x30, [sp, #-16]!;\n"
+         "bl ksu_setup_stack_chk_guard;\n"
+-        "mov x30, x19;\n"
++        "ldp x19, x30, [sp], #16;\n"
+         "b kernelsu_init;\n");
+ }
+ #define NEED_OWN_STACKPROTECTOR 1
 @@ -100,6 +100,9 @@
  static char *spoof_version = NULL;
  module_param(spoof_version, charp, 0);
@@ -57,8 +69,8 @@ diff -ruN a/core/init.c b/core/init.c
  
      } else {
 diff -ruN a/extension/cpu_spoof.c b/extension/cpu_spoof.c
---- a/extension/cpu_spoof.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/extension/cpu_spoof.c	2026-12-21 22:40:06.000000000 +0800
+--- a/extension/cpu_spoof.c
++++ b/extension/cpu_spoof.c
 @@ -173,8 +173,13 @@
                          (struct clocksource **)find_kernel_symbol_exact(
                              "curr_clocksource");
@@ -74,8 +86,8 @@ diff -ruN a/extension/cpu_spoof.c b/extension/cpu_spoof.c
                          pr_warn("ksu: set_spoof_cpu failed to resolve 'curr_clocksource'\n");
                          ++missing;
 diff -ruN a/feature/kernel_umount.c b/feature/kernel_umount.c
---- a/feature/kernel_umount.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/feature/kernel_umount.c	2026-12-21 22:43:50.000000000 +0800
+--- a/feature/kernel_umount.c
++++ b/feature/kernel_umount.c
 @@ -9,6 +9,7 @@
  #include <linux/path.h>
  #include <linux/printk.h>
@@ -122,9 +134,71 @@ diff -ruN a/feature/kernel_umount.c b/feature/kernel_umount.c
  
  static void try_umount(const char *mnt, int flags)
  {
+diff -ruN a/feature/mount_hide.c b/feature/mount_hide.c
+--- a/feature/mount_hide.c
++++ b/feature/mount_hide.c
+@@ -516,38 +516,41 @@
+      * the suffix the same way ksuinit does.
+      * NOTE: the mountstats show symbol is show_vfsstat, NOT show_mountstats.
+      */
+-    static const char *const names[] = {
+-        "show_vfsmnt",
+-        "show_mountinfo",
+-        "show_vfsstat",
++    static const char *const ops_names[] = {
+         "proc_mounts_operations",
+         "proc_mountinfo_operations",
+         "proc_mountstats_operations",
+     };
+-    unsigned long addrs[ARRAY_SIZE(names)] = {};
++    unsigned long ops_addrs[ARRAY_SIZE(ops_names)] = {};
+     struct file_operations *ops_mounts, *ops_mountinfo, *ops_mountstats;
+     int ret;
+ 
+     pr_info("mount_hide: init mount hide\n");
+ 
+-    ret = ksu_lookup_kernel_symbols(names, addrs, ARRAY_SIZE(names));
+-    if (ret < 0) {
+-        pr_err("mount_hide: symbol lookup failed: %d\n", ret);
+-        return ret;
+-    }
+-
+-    ksu_orig_show_vfsmnt = (ksu_show_fn)addrs[0];
+-    ksu_orig_show_mountinfo = (ksu_show_fn)addrs[1];
+-    ksu_orig_show_vfsstat = (ksu_show_fn)addrs[2];
++    // mounts_open/mountinfo_open/mountstats_open store the .cfi_jt trampoline
++    // on CONFIG_CFI_CLANG (< 6.1) kernels; resolve through the functable helper
++    // so p->show == expected matches and filtering activates.
++    ksu_orig_show_vfsmnt = (ksu_show_fn)ksu_resolve_symbol_for_functable_hook("show_vfsmnt");
++    ksu_orig_show_mountinfo = (ksu_show_fn)ksu_resolve_symbol_for_functable_hook("show_mountinfo");
++    ksu_orig_show_vfsstat = (ksu_show_fn)ksu_resolve_symbol_for_functable_hook("show_vfsstat");
+     if (!ksu_orig_show_vfsmnt || !ksu_orig_show_mountinfo || !ksu_orig_show_vfsstat) {
+         pr_err("mount_hide: show fns unresolved (vfsmnt=%d mountinfo=%d vfsstat=%d), refusing partial hook\n",
+                !!ksu_orig_show_vfsmnt, !!ksu_orig_show_mountinfo, !!ksu_orig_show_vfsstat);
+         return -ENOSYS;
+     }
++    pr_info("mount_hide: show fns: vfsmnt=0x%lx mountinfo=0x%lx vfsstat=0x%lx\n",
++            (unsigned long)ksu_orig_show_vfsmnt, (unsigned long)ksu_orig_show_mountinfo,
++            (unsigned long)ksu_orig_show_vfsstat);
++
++    ret = ksu_lookup_kernel_symbols(ops_names, ops_addrs, ARRAY_SIZE(ops_names));
++    if (ret < 0) {
++        pr_err("mount_hide: symbol lookup failed: %d\n", ret);
++        return ret;
++    }
+ 
+-    ops_mounts = (struct file_operations *)addrs[3];
+-    ops_mountinfo = (struct file_operations *)addrs[4];
+-    ops_mountstats = (struct file_operations *)addrs[5];
++    ops_mounts = (struct file_operations *)ops_addrs[0];
++    ops_mountinfo = (struct file_operations *)ops_addrs[1];
++    ops_mountstats = (struct file_operations *)ops_addrs[2];
+     if (!ops_mounts || !ops_mountinfo || !ops_mountstats) {
+         pr_err("mount_hide: ops unresolved (mounts=%d mountinfo=%d mountstats=%d), refusing partial hook\n",
+                !!ops_mounts, !!ops_mountinfo, !!ops_mountstats);
 diff -ruN a/feature/selinux_hide.c b/feature/selinux_hide.c
---- a/feature/selinux_hide.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/feature/selinux_hide.c	2026-12-21 22:40:06.000000000 +0800
+--- a/feature/selinux_hide.c
++++ b/feature/selinux_hide.c
 @@ -1,3 +1,5 @@
 +#include <linux/version.h>
 +#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
@@ -175,8 +249,8 @@ diff -ruN a/feature/selinux_hide.c b/feature/selinux_hide.c
 +void ksu_selinux_hide_handle_post_fs_data(void) {}
 +#endif
 diff -ruN a/feature/sucompat.c b/feature/sucompat.c
---- a/feature/sucompat.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/feature/sucompat.c	2026-12-21 22:22:08.000000000 +0800
+--- a/feature/sucompat.c
++++ b/feature/sucompat.c
 @@ -5,7 +5,7 @@
  #include <linux/preempt.h>
  #include <linux/printk.h>
@@ -187,8 +261,8 @@ diff -ruN a/feature/sucompat.c b/feature/sucompat.c
  #include <asm/current.h>
  #include <linux/cred.h>
 diff -ruN a/hook/arm64/patch_memory.c b/hook/arm64/patch_memory.c
---- a/hook/arm64/patch_memory.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/hook/arm64/patch_memory.c	2026-12-21 22:46:02.000000000 +0800
+--- a/hook/arm64/patch_memory.c
++++ b/hook/arm64/patch_memory.c
 @@ -7,6 +7,8 @@
  
  #include "../patch_memory.h"
@@ -236,8 +310,8 @@ diff -ruN a/hook/arm64/patch_memory.c b/hook/arm64/patch_memory.c
  
      pte = pte_offset_kernel(pmd, addr);
 diff -ruN a/hook/riscv64/patch_memory.c b/hook/riscv64/patch_memory.c
---- a/hook/riscv64/patch_memory.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/hook/riscv64/patch_memory.c	2026-12-21 22:22:08.000000000 +0800
+--- a/hook/riscv64/patch_memory.c
++++ b/hook/riscv64/patch_memory.c
 @@ -4,7 +4,7 @@
  #include <linux/mm.h>
  #include <linux/mutex.h>
@@ -248,8 +322,8 @@ diff -ruN a/hook/riscv64/patch_memory.c b/hook/riscv64/patch_memory.c
  #include <linux/uaccess.h>
  #include <asm/cacheflush.h>
 diff -ruN a/hook/setuid_hook.c b/hook/setuid_hook.c
---- a/hook/setuid_hook.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/hook/setuid_hook.c	2026-12-21 22:47:44.000000000 +0800
+--- a/hook/setuid_hook.c
++++ b/hook/setuid_hook.c
 @@ -28,7 +28,13 @@
  
      if (unlikely(is_uid_manager(new_uid))) {
@@ -285,8 +359,8 @@ diff -ruN a/hook/setuid_hook.c b/hook/setuid_hook.c
      } else {
          ksu_clear_task_tracepoint_flag_if_needed(current);
 diff -ruN a/hook/syscall_event_bridge.c b/hook/syscall_event_bridge.c
---- a/hook/syscall_event_bridge.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/hook/syscall_event_bridge.c	2026-12-21 22:47:44.000000000 +0800
+--- a/hook/syscall_event_bridge.c
++++ b/hook/syscall_event_bridge.c
 @@ -20,6 +20,12 @@
  #include "hook/syscall_event_bridge.h"
  #include "feature/adb_root.h"
@@ -325,8 +399,8 @@ diff -ruN a/hook/syscall_event_bridge.c b/hook/syscall_event_bridge.c
 +}
 +#endif
 diff -ruN a/hook/syscall_event_bridge.h b/hook/syscall_event_bridge.h
---- a/hook/syscall_event_bridge.h	2026-11-16 01:07:05.000000000 +0800
-+++ b/hook/syscall_event_bridge.h	2026-12-21 22:47:44.000000000 +0800
+--- a/hook/syscall_event_bridge.h
++++ b/hook/syscall_event_bridge.h
 @@ -2,6 +2,7 @@
  #define __KSU_H_SYSCALL_EVENT_BRIDGE
  
@@ -347,8 +421,8 @@ diff -ruN a/hook/syscall_event_bridge.h b/hook/syscall_event_bridge.h
  void ksu_stop_ksud_execve_hook(void);
  
 diff -ruN a/hook/syscall_hook_manager.c b/hook/syscall_hook_manager.c
---- a/hook/syscall_hook_manager.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/hook/syscall_hook_manager.c	2026-12-21 22:47:44.000000000 +0800
+--- a/hook/syscall_hook_manager.c
++++ b/hook/syscall_hook_manager.c
 @@ -141,6 +141,10 @@
      ksu_register_syscall_hook(__NR_execveat, ksu_hook_execveat);
      ksu_register_syscall_hook(__NR_newfstatat, ksu_hook_newfstatat);
@@ -372,8 +446,8 @@ diff -ruN a/hook/syscall_hook_manager.c b/hook/syscall_hook_manager.c
      ksu_syscall_hook_exit();
  
 diff -ruN a/include/uapi/app_profile.h b/include/uapi/app_profile.h
---- a/include/uapi/app_profile.h	1970-01-01 08:00:00.000000000 +0800
-+++ b/include/uapi/app_profile.h	2026-11-16 01:07:05.000000000 +0800
+--- /dev/null
++++ b/include/uapi/app_profile.h
 @@ -0,0 +1,67 @@
 +#ifndef __KSU_UAPI_APP_PROFILE_H
 +#define __KSU_UAPI_APP_PROFILE_H
@@ -443,8 +517,8 @@ diff -ruN a/include/uapi/app_profile.h b/include/uapi/app_profile.h
 +
 +#endif
 diff -ruN a/include/uapi/extension.h b/include/uapi/extension.h
---- a/include/uapi/extension.h	1970-01-01 08:00:00.000000000 +0800
-+++ b/include/uapi/extension.h	2026-11-16 01:07:05.000000000 +0800
+--- /dev/null
++++ b/include/uapi/extension.h
 @@ -0,0 +1,269 @@
 +#ifndef __KSU_UAPI_EXTENSION_H
 +#define __KSU_UAPI_EXTENSION_H
@@ -716,8 +790,8 @@ diff -ruN a/include/uapi/extension.h b/include/uapi/extension.h
 +
 +#endif /* __KSU_UAPI_EXTENSION_H */
 diff -ruN a/include/uapi/feature.h b/include/uapi/feature.h
---- a/include/uapi/feature.h	1970-01-01 08:00:00.000000000 +0800
-+++ b/include/uapi/feature.h	2026-11-16 01:07:05.000000000 +0800
+--- /dev/null
++++ b/include/uapi/feature.h
 @@ -0,0 +1,25 @@
 +#ifndef __KSU_UAPI_FEATURE_H
 +#define __KSU_UAPI_FEATURE_H
@@ -745,8 +819,8 @@ diff -ruN a/include/uapi/feature.h b/include/uapi/feature.h
 +
 +#endif
 diff -ruN a/include/uapi/ksu.h b/include/uapi/ksu.h
---- a/include/uapi/ksu.h	1970-01-01 08:00:00.000000000 +0800
-+++ b/include/uapi/ksu.h	2026-11-16 01:07:05.000000000 +0800
+--- /dev/null
++++ b/include/uapi/ksu.h
 @@ -0,0 +1,12 @@
 +#ifndef __KSU_UAPI_KSU_H
 +#define __KSU_UAPI_KSU_H
@@ -762,8 +836,8 @@ diff -ruN a/include/uapi/ksu.h b/include/uapi/ksu.h
 +#endif // __KSU_UAPI_KSU_H
 \ No newline at end of file
 diff -ruN a/include/uapi/manager.h b/include/uapi/manager.h
---- a/include/uapi/manager.h	1970-01-01 08:00:00.000000000 +0800
-+++ b/include/uapi/manager.h	2026-11-16 01:07:05.000000000 +0800
+--- /dev/null
++++ b/include/uapi/manager.h
 @@ -0,0 +1,35 @@
 +#ifndef __KSU_UAPI_MANAGER_H
 +#define __KSU_UAPI_MANAGER_H
@@ -801,8 +875,8 @@ diff -ruN a/include/uapi/manager.h b/include/uapi/manager.h
 +
 +#endif
 diff -ruN a/include/uapi/selinux.h b/include/uapi/selinux.h
---- a/include/uapi/selinux.h	1970-01-01 08:00:00.000000000 +0800
-+++ b/include/uapi/selinux.h	2026-11-16 01:07:05.000000000 +0800
+--- /dev/null
++++ b/include/uapi/selinux.h
 @@ -0,0 +1,31 @@
 +#ifndef __KSU_UAPI_SELINUX_H
 +#define __KSU_UAPI_SELINUX_H
@@ -836,8 +910,8 @@ diff -ruN a/include/uapi/selinux.h b/include/uapi/selinux.h
 +
 +#endif
 diff -ruN a/include/uapi/sulog.h b/include/uapi/sulog.h
---- a/include/uapi/sulog.h	1970-01-01 08:00:00.000000000 +0800
-+++ b/include/uapi/sulog.h	2026-11-16 01:07:05.000000000 +0800
+--- /dev/null
++++ b/include/uapi/sulog.h
 @@ -0,0 +1,32 @@
 +#ifndef __KSU_UAPI_SULOG_H
 +#define __KSU_UAPI_SULOG_H
@@ -872,8 +946,8 @@ diff -ruN a/include/uapi/sulog.h b/include/uapi/sulog.h
 +
 +#endif
 diff -ruN a/include/uapi/supercall.h b/include/uapi/supercall.h
---- a/include/uapi/supercall.h	1970-01-01 08:00:00.000000000 +0800
-+++ b/include/uapi/supercall.h	2026-11-16 01:07:05.000000000 +0800
+--- /dev/null
++++ b/include/uapi/supercall.h
 @@ -0,0 +1,230 @@
 +﻿#ifndef __KSU_UAPI_SUPERCALL_H
 +#define __KSU_UAPI_SUPERCALL_H
@@ -1106,26 +1180,57 @@ diff -ruN a/include/uapi/supercall.h b/include/uapi/supercall.h
 +
 +#endif
 diff -ruN a/include/util.h b/include/util.h
---- a/include/util.h	2026-11-16 01:07:05.000000000 +0800
-+++ b/include/util.h	2026-12-21 22:40:06.000000000 +0800
-@@ -11,6 +11,93 @@
+--- a/include/util.h
++++ b/include/util.h
+@@ -11,6 +11,132 @@
  #include <linux/ptrace.h>
  #include <linux/uaccess.h>
  
 +
 +#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
++/*
++ * On stock renoir 5.4.147 vmlinux, task_struct.pagefault_disabled sits at
++ * offset 0xb10 (verified in do_page_fault, probe_kernel_read, probe_kernel_write),
++ * whereas the OSS sm8350 header tree places it 16 bytes lower at 0xb00.
++ * Touching 0xb00 leaves the real pagefault_disabled at 0 and corrupts the wrong
++ * task_struct slot during nofault copies.
++ */
++#if defined(CONFIG_ARM64) && LINUX_VERSION_CODE == KERNEL_VERSION(5, 4, 147)
++#define KSU_PAGEFAULT_DISABLED_OFF 0xb10
++static __always_inline void ksu_pagefault_disable(void)
++{
++    preempt_disable();
++    (*(int *)((char *)current + KSU_PAGEFAULT_DISABLED_OFF))++;
++    barrier();
++}
++
++static __always_inline void ksu_pagefault_enable(void)
++{
++    barrier();
++    (*(int *)((char *)current + KSU_PAGEFAULT_DISABLED_OFF))--;
++    preempt_enable();
++}
++#else
++#define ksu_pagefault_disable pagefault_disable
++#define ksu_pagefault_enable pagefault_enable
++#endif
++
 +/* 5.4 backports of the nofault helpers from Linux 5.8 mm/maccess.c */
 +static __always_inline long ksu_copy_from_user_nofault(void *dst,
 +                                                       const void __user *src,
 +                                                       size_t size)
 +{
 +    mm_segment_t old_fs = get_fs();
++    long ret = -EFAULT;
++
 +    set_fs(USER_DS);
-+    pagefault_disable();
-+    long ret = __copy_from_user_inatomic(dst, src, size);
-+    pagefault_enable();
++    if (likely(access_ok(src, size))) {
++        ksu_pagefault_disable();
++        ret = __copy_from_user_inatomic(dst, src, size) ? -EFAULT : 0;
++        ksu_pagefault_enable();
++    }
 +    set_fs(old_fs);
-+    return ret ? -EFAULT : 0;
++    return ret;
 +}
 +#define copy_from_user_nofault ksu_copy_from_user_nofault
 +
@@ -1134,12 +1239,16 @@ diff -ruN a/include/util.h b/include/util.h
 +                                                     size_t size)
 +{
 +    mm_segment_t old_fs = get_fs();
++    long ret = -EFAULT;
++
 +    set_fs(USER_DS);
-+    pagefault_disable();
-+    long ret = __copy_to_user_inatomic(dst, src, size);
-+    pagefault_enable();
++    if (likely(access_ok(dst, size))) {
++        ksu_pagefault_disable();
++        ret = __copy_to_user_inatomic(dst, src, size) ? -EFAULT : 0;
++        ksu_pagefault_enable();
++    }
 +    set_fs(old_fs);
-+    return ret ? -EFAULT : 0;
++    return ret;
 +}
 +#define copy_to_user_nofault ksu_copy_to_user_nofault
 +
@@ -1154,9 +1263,9 @@ diff -ruN a/include/util.h b/include/util.h
 +        return 0;
 +
 +    set_fs(USER_DS);
-+    pagefault_disable();
++    ksu_pagefault_disable();
 +    ret = strncpy_from_user(dst, unsafe_addr, count);
-+    pagefault_enable();
++    ksu_pagefault_enable();
 +    set_fs(old_fs);
 +
 +    if (ret >= count) {
@@ -1174,10 +1283,12 @@ diff -ruN a/include/util.h b/include/util.h
 +                                                           size_t size)
 +{
 +    mm_segment_t old_fs = get_fs();
++    long ret;
++
 +    set_fs(KERNEL_DS);
-+    pagefault_disable();
-+    long ret = __copy_from_user_inatomic(dst, (__force const void __user *)src, size);
-+    pagefault_enable();
++    ksu_pagefault_disable();
++    ret = __copy_from_user_inatomic(dst, (__force const void __user *)src, size);
++    ksu_pagefault_enable();
 +    set_fs(old_fs);
 +    return ret ? -EFAULT : 0;
 +}
@@ -1188,10 +1299,12 @@ diff -ruN a/include/util.h b/include/util.h
 +                                                         size_t size)
 +{
 +    mm_segment_t old_fs = get_fs();
++    long ret;
++
 +    set_fs(KERNEL_DS);
-+    pagefault_disable();
-+    long ret = __copy_to_user_inatomic((__force void __user *)dst, src, size);
-+    pagefault_enable();
++    ksu_pagefault_disable();
++    ret = __copy_to_user_inatomic((__force void __user *)dst, src, size);
++    ksu_pagefault_enable();
 +    set_fs(old_fs);
 +    return ret ? -EFAULT : 0;
 +}
@@ -1203,8 +1316,8 @@ diff -ruN a/include/util.h b/include/util.h
  
  #if defined(__aarch64__)
 diff -ruN a/infra/file_wrapper.c b/infra/file_wrapper.c
---- a/infra/file_wrapper.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/infra/file_wrapper.c	2026-12-21 22:28:51.000000000 +0800
+--- a/infra/file_wrapper.c
++++ b/infra/file_wrapper.c
 @@ -437,6 +437,15 @@
  // Borrow kernel's anon_inode_mnt, so that we don't need to mount one by ourselves.
  static struct vfsmount *anon_inode_mnt __read_mostly;
@@ -1222,8 +1335,8 @@ diff -ruN a/infra/file_wrapper.c b/infra/file_wrapper.c
  {
      struct inode *inode;
 diff -ruN a/infra/seccomp_cache.c b/infra/seccomp_cache.c
---- a/infra/seccomp_cache.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/infra/seccomp_cache.c	2026-12-21 22:29:49.000000000 +0800
+--- a/infra/seccomp_cache.c
++++ b/infra/seccomp_cache.c
 @@ -8,6 +8,7 @@
  #include "klog.h" // IWYU pragma: keep
  #include "infra/seccomp_cache.h"
@@ -1252,8 +1365,8 @@ diff -ruN a/infra/seccomp_cache.c b/infra/seccomp_cache.c
 +}
 +#endif
 diff -ruN a/infra/su_mount_ns.c b/infra/su_mount_ns.c
---- a/infra/su_mount_ns.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/infra/su_mount_ns.c	2026-12-21 22:43:50.000000000 +0800
+--- a/infra/su_mount_ns.c
++++ b/infra/su_mount_ns.c
 @@ -21,8 +21,37 @@
  #include "infra/su_mount_ns.h"
  #include "util.h"
@@ -1292,26 +1405,74 @@ diff -ruN a/infra/su_mount_ns.c b/infra/su_mount_ns.c
  
  // global mode , need CAP_SYS_ADMIN and CAP_SYS_CHROOT to perform setns
  static void ksu_mnt_ns_global(void)
+diff -ruN a/infra/symbol_resolver.c b/infra/symbol_resolver.c
+--- a/infra/symbol_resolver.c
++++ b/infra/symbol_resolver.c
+@@ -95,6 +95,11 @@
+     struct ksu_lookup_symbol_ctx *ctx = data;
+     size_t name_len;
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
++    // vmlinux symbols come first; stop before matching module symbols.
++    if (mod)
++        return 1;
++#endif
+     if (!name || !addr)
+         return 0;
+ 
+@@ -102,7 +107,7 @@
+ 
+     if (strcmp(name, ctx->symbol_name) != 0) {
+         if (name_len <= ctx->symbol_len || strncmp(name, ctx->symbol_name, ctx->symbol_len) != 0 ||
+-            name[ctx->symbol_len] != '.')
++            (name[ctx->symbol_len] != '.' && name[ctx->symbol_len] != '$'))
+             return 0;
+     }
+ 
 diff -ruN a/kernel_compat.h b/kernel_compat.h
---- a/kernel_compat.h	2026-11-16 01:07:05.000000000 +0800
-+++ b/kernel_compat.h	2026-12-21 22:25:49.000000000 +0800
-@@ -21,4 +21,48 @@
+--- a/kernel_compat.h
++++ b/kernel_compat.h
+@@ -21,4 +21,72 @@
      return copy_from_user(to, from, count);
  }
  
 +#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
++#if defined(CONFIG_ARM64) && LINUX_VERSION_CODE == KERNEL_VERSION(5, 4, 147)
++#define KSU_PAGEFAULT_DISABLED_OFF 0xb10
++static __always_inline void ksu_pagefault_disable(void)
++{
++    preempt_disable();
++    (*(int *)((char *)current + KSU_PAGEFAULT_DISABLED_OFF))++;
++    barrier();
++}
++
++static __always_inline void ksu_pagefault_enable(void)
++{
++    barrier();
++    (*(int *)((char *)current + KSU_PAGEFAULT_DISABLED_OFF))--;
++    preempt_enable();
++}
++#else
++#define ksu_pagefault_disable pagefault_disable
++#define ksu_pagefault_enable pagefault_enable
++#endif
++
 +/* 5.4 backports of the nofault helpers from Linux 5.8 mm/maccess.c */
 +static __always_inline long ksu_copy_from_user_nofault(void *dst,
 +                                                       const void __user *src,
 +                                                       size_t size)
 +{
 +    mm_segment_t old_fs = get_fs();
++    long ret = -EFAULT;
++
 +    set_fs(USER_DS);
-+    pagefault_disable();
-+    long ret = __copy_from_user_inatomic(dst, src, size);
-+    pagefault_enable();
++    if (likely(access_ok(src, size))) {
++        ksu_pagefault_disable();
++        ret = __copy_from_user_inatomic(dst, src, size) ? -EFAULT : 0;
++        ksu_pagefault_enable();
++    }
 +    set_fs(old_fs);
-+    return ret ? -EFAULT : 0;
++    return ret;
 +}
 +#define copy_from_user_nofault ksu_copy_from_user_nofault
 +
@@ -1326,9 +1487,9 @@ diff -ruN a/kernel_compat.h b/kernel_compat.h
 +        return 0;
 +
 +    set_fs(USER_DS);
-+    pagefault_disable();
++    ksu_pagefault_disable();
 +    ret = strncpy_from_user(dst, unsafe_addr, count);
-+    pagefault_enable();
++    ksu_pagefault_enable();
 +    set_fs(old_fs);
 +
 +    if (ret >= count) {
@@ -1345,8 +1506,8 @@ diff -ruN a/kernel_compat.h b/kernel_compat.h
 +
  #endif
 diff -ruN a/manager/pkg_observer.c b/manager/pkg_observer.c
---- a/manager/pkg_observer.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/manager/pkg_observer.c	2026-12-21 22:30:18.000000000 +0800
+--- a/manager/pkg_observer.c
++++ b/manager/pkg_observer.c
 @@ -76,9 +76,27 @@
      return 0;
  }
@@ -1376,8 +1537,8 @@ diff -ruN a/manager/pkg_observer.c b/manager/pkg_observer.c
  static int add_mark_on_inode(struct inode *inode, u32 mask, struct fsnotify_mark **out)
  {
 diff -ruN a/policy/allowlist.c b/policy/allowlist.c
---- a/policy/allowlist.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/policy/allowlist.c	2026-12-21 22:30:37.000000000 +0800
+--- a/policy/allowlist.c
++++ b/policy/allowlist.c
 @@ -3,6 +3,7 @@
  #include <linux/rculist.h>
  #include <linux/mutex.h>
@@ -1398,8 +1559,8 @@ diff -ruN a/policy/allowlist.c b/policy/allowlist.c
  #define FILE_FORMAT_VERSION 4 // u32
  
 diff -ruN a/policy/app_profile.c b/policy/app_profile.c
---- a/policy/app_profile.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/policy/app_profile.c	2026-12-21 23:06:58.000000000 +0800
+--- a/policy/app_profile.c
++++ b/policy/app_profile.c
 @@ -81,6 +81,13 @@
  
  static void disable_seccomp(void)
@@ -1433,8 +1594,8 @@ diff -ruN a/policy/app_profile.c b/policy/app_profile.c
  
  int escape_with_root_profile(void)
 diff -ruN a/runtime/ksud_integration.c b/runtime/ksud_integration.c
---- a/runtime/ksud_integration.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/runtime/ksud_integration.c	2026-12-21 22:40:06.000000000 +0800
+--- a/runtime/ksud_integration.c
++++ b/runtime/ksud_integration.c
 @@ -23,6 +23,7 @@
  #include "arch.h"
  #include "klog.h" // IWYU pragma: keep
@@ -1444,19 +1605,24 @@ diff -ruN a/runtime/ksud_integration.c b/runtime/ksud_integration.c
  #include "runtime/ksud_boot.h"
  #include "policy/feature.h"
 diff -ruN a/selinux/rules.c b/selinux/rules.c
---- a/selinux/rules.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/selinux/rules.c	2026-12-21 22:40:06.000000000 +0800
-@@ -6,6 +6,9 @@
+--- a/selinux/rules.c
++++ b/selinux/rules.c
+@@ -6,18 +6,24 @@
  #include <linux/lockdep.h>
  #include <linux/slab.h>
  #include <linux/string.h>
-+#include <linux/stop_machine.h>
++#include <linux/mutex.h>
++#include <linux/vmalloc.h>
 +#include <linux/sched.h>
-+#include <linux/cpumask.h>
  
  #include "uapi/selinux.h"
  #include "klog.h" // IWYU pragma: keep
-@@ -17,7 +20,9 @@
+ #include "selinux.h"
+ #include "sepolicy.h"
+ #include "ss/services.h"
++#include "ss/conditional.h"
+ #include "linux/lsm_audit.h" // IWYU pragma: keep
+ #include "xfrm.h"
  
  struct selinux_policy *backup_sepolicy;
  
@@ -1466,30 +1632,491 @@ diff -ruN a/selinux/rules.c b/selinux/rules.c
  
  #define ALL NULL
  
-@@ -42,6 +47,119 @@
+@@ -42,6 +48,565 @@
      selinux_xfrm_notify_policyload();
  }
  
 +#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
-+static struct policydb *ksu_get_policydb(void)
++static DEFINE_MUTEX(ksu_sepolicy_mutex);
++
++struct ksu_len_ctx {
++    struct policydb *p;
++    size_t len;
++};
++
++static size_t ksu_ebitmap_len(const struct ebitmap *e)
 +{
-+    return &selinux_state.ss->policydb;
++    struct ebitmap_node *n;
++    int bit, last_startbit = -1;
++    size_t count = 0;
++
++    ebitmap_for_each_positive_bit((struct ebitmap *)e, n, bit)
++    {
++        int startbit = rounddown(bit, (int)(sizeof(u64) * 8));
++        if (startbit > last_startbit) {
++            count++;
++            last_startbit = startbit;
++        }
++    }
++    return sizeof(u32) * 3 + count * (sizeof(u32) + sizeof(u64));
 +}
 +
-+static rwlock_t *ksu_get_policy_rwlock(void)
++static size_t ksu_mls_level_len(struct mls_level *l)
 +{
-+    return &selinux_state.ss->policy_rwlock;
++    return sizeof(u32) + ksu_ebitmap_len(&l->cat);
 +}
 +
-+static u32 ksu_get_latest_granting_inc(void)
++static size_t ksu_mls_range_len(struct mls_range *r)
 +{
-+    selinux_state.ss->latest_granting++;
-+    return selinux_state.ss->latest_granting;
++    int eq = mls_level_eq(&r->level[1], &r->level[0]);
++    size_t len = sizeof(u32) * (eq ? 2 : 3);
++
++    len += ksu_ebitmap_len(&r->level[0].cat);
++    if (!eq)
++        len += ksu_ebitmap_len(&r->level[1].cat);
++    return len;
 +}
 +
-+static int apply_kernelsu_rules_fn(void *ptr)
++static size_t ksu_context_len(struct context *c)
 +{
-+    struct policydb *db = (struct policydb *)ptr;
++    return sizeof(u32) * 3 + ksu_mls_range_len(&c->range);
++}
++
++static size_t ksu_avtab_item_len(const struct avtab_node *cur)
++{
++    size_t len = sizeof(u16) * 4;
++
++    if (cur->key.specified & AVTAB_XPERMS)
++        len += sizeof(u8) * 2 + sizeof(u32) * ARRAY_SIZE(cur->datum.u.xperms->perms.p);
++    else
++        len += sizeof(u32);
++    return len;
++}
++
++static int ksu_perm_len_cb(void *vkey, void *datum, void *ptr)
++{
++    size_t *len = ptr;
++
++    (void)datum;
++    *len += sizeof(u32) * 2 + strlen((const char *)vkey);
++    return 0;
++}
++
++static int ksu_common_len_cb(void *vkey, void *datum, void *ptr)
++{
++    struct ksu_len_ctx *ctx = ptr;
++    struct common_datum *comdatum = datum;
++
++    ctx->len += sizeof(u32) * 4 + strlen((const char *)vkey);
++    if (comdatum->permissions.table)
++        hashtab_map(comdatum->permissions.table, ksu_perm_len_cb, &ctx->len);
++    return 0;
++}
++
++static size_t ksu_cons_len(struct policydb *p, struct constraint_node *node)
++{
++    struct constraint_node *c;
++    struct constraint_expr *e;
++    size_t len = 0;
++
++    for (c = node; c; c = c->next) {
++        len += sizeof(u32) * 2;
++        for (e = c->expr; e; e = e->next) {
++            len += sizeof(u32) * 3;
++            if (e->expr_type == CEXPR_NAMES) {
++                len += ksu_ebitmap_len(&e->names);
++                if (p->policyvers >= POLICYDB_VERSION_CONSTRAINT_NAMES) {
++                    len += ksu_ebitmap_len(&e->type_names->types);
++                    len += ksu_ebitmap_len(&e->type_names->negset);
++                    len += sizeof(u32);
++                }
++            }
++        }
++    }
++    return len;
++}
++
++static int ksu_class_len_cb(void *vkey, void *datum, void *ptr)
++{
++    struct ksu_len_ctx *ctx = ptr;
++    struct class_datum *cladatum = datum;
++
++    ctx->len += sizeof(u32) * 6 + strlen((const char *)vkey);
++    if (cladatum->comkey)
++        ctx->len += strlen(cladatum->comkey);
++    if (cladatum->permissions.table)
++        hashtab_map(cladatum->permissions.table, ksu_perm_len_cb, &ctx->len);
++    ctx->len += ksu_cons_len(ctx->p, cladatum->constraints);
++    ctx->len += sizeof(u32);
++    ctx->len += ksu_cons_len(ctx->p, cladatum->validatetrans);
++    if (ctx->p->policyvers >= POLICYDB_VERSION_NEW_OBJECT_DEFAULTS)
++        ctx->len += sizeof(u32) * 3;
++    if (ctx->p->policyvers >= POLICYDB_VERSION_DEFAULT_TYPE)
++        ctx->len += sizeof(u32);
++    return 0;
++}
++
++static int ksu_role_len_cb(void *vkey, void *datum, void *ptr)
++{
++    struct ksu_len_ctx *ctx = ptr;
++    struct role_datum *role = datum;
++
++    ctx->len += sizeof(u32) * (ctx->p->policyvers >= POLICYDB_VERSION_BOUNDARY ? 3 : 2);
++    ctx->len += strlen((const char *)vkey);
++    ctx->len += ksu_ebitmap_len(&role->dominates);
++    ctx->len += ksu_ebitmap_len(&role->types);
++    return 0;
++}
++
++static int ksu_type_len_cb(void *vkey, void *datum, void *ptr)
++{
++    struct ksu_len_ctx *ctx = ptr;
++
++    (void)datum;
++    ctx->len += sizeof(u32) * (ctx->p->policyvers >= POLICYDB_VERSION_BOUNDARY ? 4 : 3);
++    ctx->len += strlen((const char *)vkey);
++    return 0;
++}
++
++static int ksu_user_len_cb(void *vkey, void *datum, void *ptr)
++{
++    struct ksu_len_ctx *ctx = ptr;
++    struct user_datum *usrdatum = datum;
++
++    ctx->len += sizeof(u32) * (ctx->p->policyvers >= POLICYDB_VERSION_BOUNDARY ? 3 : 2);
++    ctx->len += strlen((const char *)vkey);
++    ctx->len += ksu_ebitmap_len(&usrdatum->roles);
++    ctx->len += ksu_mls_range_len(&usrdatum->range);
++    ctx->len += ksu_mls_level_len(&usrdatum->dfltlevel);
++    return 0;
++}
++
++static int ksu_bool_len_cb(void *vkey, void *datum, void *ptr)
++{
++    struct ksu_len_ctx *ctx = ptr;
++
++    (void)datum;
++    ctx->len += sizeof(u32) * 3 + strlen((const char *)vkey);
++    return 0;
++}
++
++static int ksu_sens_len_cb(void *vkey, void *datum, void *ptr)
++{
++    struct ksu_len_ctx *ctx = ptr;
++    struct level_datum *levdatum = datum;
++
++    ctx->len += sizeof(u32) * 2 + strlen((const char *)vkey);
++    ctx->len += ksu_mls_level_len(levdatum->level);
++    return 0;
++}
++
++static int ksu_cat_len_cb(void *vkey, void *datum, void *ptr)
++{
++    struct ksu_len_ctx *ctx = ptr;
++
++    (void)datum;
++    ctx->len += sizeof(u32) * 3 + strlen((const char *)vkey);
++    return 0;
++}
++
++static int ksu_range_len_cb(void *key, void *datum, void *ptr)
++{
++    struct ksu_len_ctx *ctx = ptr;
++    struct mls_range *r = datum;
++
++    (void)key;
++    ctx->len += sizeof(u32) * (ctx->p->policyvers >= POLICYDB_VERSION_RANGETRANS ? 3 : 2);
++    ctx->len += ksu_mls_range_len(r);
++    return 0;
++}
++
++static int ksu_filename_len_cb(void *key, void *datum, void *ptr)
++{
++    struct ksu_len_ctx *ctx = ptr;
++    struct filename_trans *ft = key;
++
++    (void)datum;
++    ctx->len += sizeof(u32) + strlen(ft->name) + sizeof(u32) * 4;
++    return 0;
++}
++
++static size_t ksu_cond_av_list_len(struct cond_av_list *list)
++{
++    struct cond_av_list *cur;
++    size_t len = sizeof(u32);
++
++    for (cur = list; cur; cur = cur->next)
++        len += ksu_avtab_item_len(cur->node);
++    return len;
++}
++
++/*
++ * Exact byte count that 5.4.147 policydb_write() emits. 5.4's put_entry()
++ * performs no bounds check on fp->len, so computing the exact size under
++ * policy_rwlock prevents vmalloc buffer overflows both in our snapshot and in
++ * subsequent security_read_policy() calls after rules are added.
++ */
++static size_t ksu_policydb_serialized_len(struct policydb *p)
++{
++    static int (*const sym_len_cb[SYM_NUM])(void *, void *, void *) = {
++        ksu_common_len_cb, ksu_class_len_cb, ksu_role_len_cb, ksu_type_len_cb,
++        ksu_user_len_cb,   ksu_bool_len_cb,  ksu_sens_len_cb, ksu_cat_len_cb,
++    };
++    struct ksu_len_ctx ctx = { .p = p, .len = 0 };
++    struct cond_node *cnode;
++    struct cond_expr *expr;
++    struct role_trans *rt;
++    struct role_allow *ra;
++    struct ocontext *oc;
++    struct genfs *gfs;
++    unsigned int i, ocon_num;
++
++    if (p->policyvers < POLICYDB_VERSION_AVTAB || p->policyvers > POLICYDB_VERSION_INFINIBAND)
++        return 0;
++    ocon_num = (p->policyvers >= POLICYDB_VERSION_INFINIBAND) ? OCON_NUM : (OCON_NUM - 2);
++
++    ctx.len += sizeof(u32) * 2 + strlen(POLICYDB_STRING) + sizeof(u32) * 4;
++    if (p->policyvers >= POLICYDB_VERSION_POLCAP)
++        ctx.len += ksu_ebitmap_len(&p->policycaps);
++    if (p->policyvers >= POLICYDB_VERSION_PERMISSIVE)
++        ctx.len += ksu_ebitmap_len(&p->permissive_map);
++
++    for (i = 0; i < SYM_NUM; i++) {
++        ctx.len += sizeof(u32) * 2;
++        if (p->symtab[i].table)
++            hashtab_map(p->symtab[i].table, sym_len_cb[i], &ctx);
++    }
++
++    ctx.len += sizeof(u32);
++    for (i = 0; i < p->te_avtab.nslot; i++) {
++        struct avtab_node *cur;
++        for (cur = p->te_avtab.htable[i]; cur; cur = cur->next)
++            ctx.len += ksu_avtab_item_len(cur);
++    }
++
++    ctx.len += sizeof(u32);
++    for (cnode = p->cond_list; cnode; cnode = cnode->next) {
++        ctx.len += sizeof(u32) * 2;
++        for (expr = cnode->expr; expr; expr = expr->next)
++            ctx.len += sizeof(u32) * 2;
++        ctx.len += ksu_cond_av_list_len(cnode->true_list);
++        ctx.len += ksu_cond_av_list_len(cnode->false_list);
++    }
++
++    ctx.len += sizeof(u32);
++    for (rt = p->role_tr; rt; rt = rt->next)
++        ctx.len += sizeof(u32) * (p->policyvers >= POLICYDB_VERSION_ROLETRANS ? 4 : 3);
++
++    ctx.len += sizeof(u32);
++    for (ra = p->role_allow; ra; ra = ra->next)
++        ctx.len += sizeof(u32) * 2;
++
++    if (p->policyvers >= POLICYDB_VERSION_FILENAME_TRANS) {
++        ctx.len += sizeof(u32);
++        if (p->filename_trans)
++            hashtab_map(p->filename_trans, ksu_filename_len_cb, &ctx);
++    }
++
++    for (i = 0; i < ocon_num; i++) {
++        ctx.len += sizeof(u32);
++        for (oc = p->ocontexts[i]; oc; oc = oc->next) {
++            switch (i) {
++            case OCON_ISID:
++                ctx.len += sizeof(u32) + ksu_context_len(&oc->context[0]);
++                break;
++            case OCON_FS:
++            case OCON_NETIF:
++                ctx.len += sizeof(u32) + strlen(oc->u.name) + ksu_context_len(&oc->context[0]) +
++                           ksu_context_len(&oc->context[1]);
++                break;
++            case OCON_PORT:
++                ctx.len += sizeof(u32) * 3 + ksu_context_len(&oc->context[0]);
++                break;
++            case OCON_NODE:
++                ctx.len += sizeof(u32) * 2 + ksu_context_len(&oc->context[0]);
++                break;
++            case OCON_FSUSE:
++                ctx.len += sizeof(u32) * 2 + strlen(oc->u.name) + ksu_context_len(&oc->context[0]);
++                break;
++            case OCON_NODE6:
++                ctx.len += sizeof(u32) * 8 + ksu_context_len(&oc->context[0]);
++                break;
++            case OCON_IBPKEY:
++                ctx.len += sizeof(u64) + sizeof(u32) * 2 + ksu_context_len(&oc->context[0]);
++                break;
++            case OCON_IBENDPORT:
++                ctx.len += sizeof(u32) * 2 + strlen(oc->u.ibendport.dev_name) + ksu_context_len(&oc->context[0]);
++                break;
++            }
++        }
++    }
++
++    ctx.len += sizeof(u32);
++    for (gfs = p->genfs; gfs; gfs = gfs->next) {
++        ctx.len += sizeof(u32) + strlen(gfs->fstype) + sizeof(u32);
++        for (oc = gfs->head; oc; oc = oc->next)
++            ctx.len += sizeof(u32) + strlen(oc->u.name) + sizeof(u32) + ksu_context_len(&oc->context[0]);
++    }
++
++    ctx.len += sizeof(u32);
++    if (p->range_tr)
++        hashtab_map(p->range_tr, ksu_range_len_cb, &ctx);
++
++    for (i = 0; i < p->p_types.nprim; i++)
++        ctx.len += ksu_ebitmap_len(&p->type_attr_map_array[i]);
++
++    return ctx.len;
++}
++
++static int ksu_edit_policydb_54(int (*edit_fn)(struct policydb *db, void *arg), void *arg)
++{
++    static const size_t kConfigOff = 20;
++    struct selinux_ss *ss = selinux_state.ss;
++    void *data = NULL;
++    size_t buf_len = 0;
++    int race_retries = 0;
++    int alloc_retries = 0;
++    int ret = 0;
++
++    if (!selinux_state.initialized || !ss)
++        return -EINVAL;
++
++    mutex_lock(&ksu_sepolicy_mutex);
++
++    while (race_retries < 5 && alloc_retries < 5) {
++        unsigned long flags;
++        struct policy_file fp;
++        struct policydb *pair, *old_db, *new_db;
++        size_t need, written, new_len;
++        int netlink_route, netlink_getneigh;
++        u32 snap_seqno, seqno;
++
++        read_lock_irqsave(&ss->policy_rwlock, flags);
++        need = ksu_policydb_serialized_len(&ss->policydb);
++        if (!need) {
++            read_unlock_irqrestore(&ss->policy_rwlock, flags);
++            pr_err("sepolicy: unsupported policyvers %d\n", ss->policydb.policyvers);
++            ret = -EINVAL;
++            goto out_unlock;
++        }
++        if (!data || buf_len < need) {
++            size_t grow;
++            read_unlock_irqrestore(&ss->policy_rwlock, flags);
++            kvfree(data);
++            grow = max_t(size_t, need >> 3, 65536);
++            if (need > SIZE_MAX - grow) {
++                data = NULL;
++                ret = -ENOMEM;
++                goto out_unlock;
++            }
++            buf_len = need + grow;
++            data = vmalloc(buf_len);
++            if (!data) {
++                pr_err("sepolicy: alloc snapshot buffer len %zu failed\n", buf_len);
++                ret = -ENOMEM;
++                goto out_unlock;
++            }
++            alloc_retries++;
++            continue;
++        }
++
++        fp.data = data;
++        fp.len = buf_len;
++        ret = policydb_write(&ss->policydb, &fp);
++        snap_seqno = ss->latest_granting;
++        netlink_route = ss->policydb.android_netlink_route;
++        netlink_getneigh = ss->policydb.android_netlink_getneigh;
++        read_unlock_irqrestore(&ss->policy_rwlock, flags);
++
++        if (ret) {
++            pr_err("sepolicy: policydb_write failed: %d\n", ret);
++            goto out_unlock;
++        }
++
++        written = buf_len - fp.len;
++        if (written != need) {
++            pr_err("sepolicy: serialized len mismatch: got %zu expected %zu\n", written, need);
++            ret = -EINVAL;
++            goto out_unlock;
++        }
++
++        if (written >= kConfigOff + sizeof(u32)) {
++            u32 *config_ptr = (u32 *)((unsigned long)data + kConfigOff);
++            if (netlink_route)
++                *config_ptr |= POLICYDB_CONFIG_ANDROID_NETLINK_ROUTE;
++            if (netlink_getneigh)
++                *config_ptr |= POLICYDB_CONFIG_ANDROID_NETLINK_GETNEIGH;
++        }
++
++        pair = kcalloc(2, sizeof(*pair), GFP_KERNEL);
++        if (!pair) {
++            ret = -ENOMEM;
++            goto out_unlock;
++        }
++        old_db = pair;
++        new_db = pair + 1;
++
++        fp.data = data;
++        fp.len = written;
++        ret = policydb_read(new_db, &fp);
++        kvfree(data);
++        data = NULL;
++        buf_len = 0;
++        if (ret) {
++            /* policydb_read() calls policydb_destroy(new_db) on error */
++            pr_err("sepolicy: policydb_read failed: %d\n", ret);
++            kfree(pair);
++            goto out_unlock;
++        }
++
++        ret = edit_fn(new_db, arg);
++        if (ret) {
++            policydb_destroy(new_db);
++            kfree(pair);
++            goto out_unlock;
++        }
++
++        new_len = ksu_policydb_serialized_len(new_db);
++        if (!new_len) {
++            policydb_destroy(new_db);
++            kfree(pair);
++            ret = -EINVAL;
++            goto out_unlock;
++        }
++        new_db->len = new_len;
++
++        write_lock_irqsave(&ss->policy_rwlock, flags);
++        if (ss->latest_granting != snap_seqno) {
++            write_unlock_irqrestore(&ss->policy_rwlock, flags);
++            policydb_destroy(new_db);
++            kfree(pair);
++            race_retries++;
++            alloc_retries = 0;
++            continue;
++        }
++        memcpy(old_db, &ss->policydb, sizeof(*old_db));
++        memcpy(&ss->policydb, new_db, sizeof(*new_db));
++        seqno = ++ss->latest_granting;
++        write_unlock_irqrestore(&ss->policy_rwlock, flags);
++
++        policydb_destroy(old_db);
++        kfree(pair);
++        reset_avc_cache(seqno);
++        ret = 0;
++        goto out_unlock;
++    }
++
++    ret = -EAGAIN;
++
++out_unlock:
++    kvfree(data);
++    mutex_unlock(&ksu_sepolicy_mutex);
++    return ret;
++}
++
++static int apply_kernelsu_rules_fn(struct policydb *db, void *ptr)
++{
++    (void)ptr;
 +
 +    ksu_type(db, KERNEL_SU_DOMAIN, "domain");
 +    ksu_permissive(db, KERNEL_SU_DOMAIN);
@@ -1556,37 +2183,22 @@ diff -ruN a/selinux/rules.c b/selinux/rules.c
 +
 +void apply_kernelsu_rules()
 +{
-+    struct policydb *db;
-+    rwlock_t *lock;
++    int ret;
 +
 +    if (!getenforce()) {
 +        pr_info("SELinux permissive or disabled, apply rules!\n");
 +    }
 +
-+    db = ksu_get_policydb();
-+    lock = ksu_get_policy_rwlock();
-+    if (!lock) {
-+        stop_machine(apply_kernelsu_rules_fn, (void *)db, NULL);
-+    } else {
-+        set_cpus_allowed_ptr(current, cpumask_of(raw_smp_processor_id()));
-+        write_lock(lock);
-+        preempt_enable();
-+
-+        apply_kernelsu_rules_fn((void *)db);
-+
-+        preempt_disable();
-+        write_unlock(lock);
-+        set_cpus_allowed_ptr(current, cpu_online_mask);
++    ret = ksu_edit_policydb_54(apply_kernelsu_rules_fn, NULL);
++    if (ret) {
++        pr_err("sepolicy: apply_kernelsu_rules failed: %d\n", ret);
 +    }
-+
-+    smp_mb();
-+    reset_avc_cache(ksu_get_latest_granting_inc());
 +}
 +#else
  void apply_kernelsu_rules()
  {
      struct selinux_policy *pol, *old_pol;
-@@ -168,6 +286,7 @@
+@@ -168,6 +733,7 @@
  out_unlock:
      mutex_unlock(&selinux_state.policy_mutex);
  }
@@ -1594,7 +2206,7 @@ diff -ruN a/selinux/rules.c b/selinux/rules.c
  
  #define KSU_SEPOLICY_MAX_BATCH_SIZE (8U * 1024U * 1024U)
  #define KSU_SEPOLICY_MAX_ARGS 5
-@@ -434,6 +553,7 @@
+@@ -434,6 +1000,7 @@
      }
  }
  
@@ -1602,7 +2214,7 @@ diff -ruN a/selinux/rules.c b/selinux/rules.c
  int handle_sepolicy(void __user *user_data, u64 data_len)
  {
      struct selinux_policy *pol, *old_pol;
-@@ -540,3 +660,126 @@
+@@ -540,3 +1107,108 @@
  
      return ret;
  }
@@ -1613,13 +2225,12 @@ diff -ruN a/selinux/rules.c b/selinux/rules.c
 +    u64 data_len;
 +};
 +
-+static int handle_sepolicy_fn(void *data)
++static int handle_sepolicy_fn(struct policydb *db, void *data)
 +{
 +    struct sepol_batch_cursor cursor;
 +    int ret = 0;
 +    u32 cmd_index = 0;
 +    int success_cmd_count = 0;
-+    struct policydb *db = ksu_get_policydb();
 +    struct ksu_handle_sepolicy_args *ctx = (struct ksu_handle_sepolicy_args *)data;
 +
 +    cursor.cur = ctx->payload;
@@ -1673,7 +2284,6 @@ diff -ruN a/selinux/rules.c b/selinux/rules.c
 +    int ret = 0;
 +    int success_cmd_count = 0;
 +    struct ksu_handle_sepolicy_args ctx;
-+    rwlock_t *lock;
 +
 +    if (!user_data || !data_len) {
 +        return -EINVAL;
@@ -1701,27 +2311,11 @@ diff -ruN a/selinux/rules.c b/selinux/rules.c
 +    ctx.payload = payload;
 +    ctx.data_len = data_len;
 +
-+    lock = ksu_get_policy_rwlock();
-+    if (!lock) {
-+        ret = stop_machine(handle_sepolicy_fn, (void *)&ctx, NULL);
-+    } else {
-+        set_cpus_allowed_ptr(current, cpumask_of(raw_smp_processor_id()));
-+        write_lock(lock);
-+        preempt_enable();
-+
-+        ret = handle_sepolicy_fn((void *)&ctx);
-+
-+        preempt_disable();
-+        write_unlock(lock);
-+        set_cpus_allowed_ptr(current, cpu_online_mask);
-+    }
-+
++    ret = ksu_edit_policydb_54(handle_sepolicy_fn, (void *)&ctx);
 +    if (ret) {
 +        goto out_free;
 +    }
 +
-+    smp_mb();
-+    reset_avc_cache(ksu_get_latest_granting_inc());
 +    ret = success_cmd_count;
 +
 +out_free:
@@ -1730,8 +2324,8 @@ diff -ruN a/selinux/rules.c b/selinux/rules.c
 +}
 +#endif
 diff -ruN a/selinux/sepolicy.c b/selinux/sepolicy.c
---- a/selinux/sepolicy.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/selinux/sepolicy.c	2026-12-21 22:40:06.000000000 +0800
+--- a/selinux/sepolicy.c
++++ b/selinux/sepolicy.c
 @@ -547,7 +547,6 @@
  {
      struct type_datum *src, *tgt, *def;
@@ -1808,8 +2402,8 @@ diff -ruN a/selinux/sepolicy.c b/selinux/sepolicy.c
  }
 +#endif
 diff -ruN a/sulog/event.c b/sulog/event.c
---- a/sulog/event.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/sulog/event.c	2026-12-21 22:40:45.000000000 +0800
+--- a/sulog/event.c
++++ b/sulog/event.c
 @@ -2,7 +2,12 @@
  #include <linux/compat.h>
  #include <linux/cred.h>
@@ -1832,8 +2426,8 @@ diff -ruN a/sulog/event.c b/sulog/event.c
  
  #define KSU_SULOG_MAX_QUEUED 256U
 diff -ruN a/supercall/dispatch.c b/supercall/dispatch.c
---- a/supercall/dispatch.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/supercall/dispatch.c	2026-12-21 22:40:06.000000000 +0800
+--- a/supercall/dispatch.c
++++ b/supercall/dispatch.c
 @@ -1,3 +1,5 @@
 +#include <linux/sched/task.h>
 +#include <linux/sched/signal.h>
@@ -1841,8 +2435,8 @@ diff -ruN a/supercall/dispatch.c b/supercall/dispatch.c
  #include <linux/cred.h>
  #include <linux/kallsyms.h>
 diff -ruN a/supercall/supercall.c b/supercall/supercall.c
---- a/supercall/supercall.c	2026-11-16 01:07:05.000000000 +0800
-+++ b/supercall/supercall.c	2026-12-21 22:40:06.000000000 +0800
+--- a/supercall/supercall.c
++++ b/supercall/supercall.c
 @@ -8,6 +8,12 @@
  #include <linux/slab.h>
  #include <linux/syscalls.h>

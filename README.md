@@ -1,9 +1,9 @@
 # XiaoMi 11 Lite 5G (`renoir`) 临时 Root 与 SukiSU-Nova v3.0.0 LKM
 
-> [!WARNING]
-> **当前版本：`v0.1.0-wip`（WIP 源码归档 — 请暂勿在真机加载尚未合入修复的 `kernelsu.ko`）**
+> [!NOTE]
+> **当前版本：`v1.0.0`（已完成 4 项 5.4.147 审计修复并通过离线静态/反汇编独立验证）**
 >
-> 仓库已收录完整的 `CVE-2023-33107` 临时 Root 源码与产物（`renoir_probe`）、`absloader` 及基础 5.4.147 兼容补丁。审计已确认 4 项必须在真机加载前修复的 LKM 问题（见第 5.1 节），因此 `v0.1.0-wip` **暂不附带 `kernelsu.ko`**；修复通过独立验证后将在 **`v1.0.0`** 正式发布并更新补丁与内核模块附件。
+> 本版本已合入第 5.1 节的全部 4 项修复、同步更新 `module/patches/renoir-5.4-compat.patch`（36 文件，零本地路径），并在 Release 中附带 `--strip-debug` 后的 `kernelsu.ko`、`absloader`、`renoir_probe` 与 `sha256sums.txt`。加载前仍请严格核对 SHA-256、确认 `kptr_restrict == 0` 并先执行 `--dry` 预检。
 
 > 基于 **`CVE-2023-33107`**（Qualcomm Adreno KGSL UAF）临时提权链路与 **SukiSU-Nova `v3.0.0`**（非 GKI `5.4.147`）内核模块的完整适配方案。全程仅驻留当前开机内存，**不修改 `boot` / `vendor_boot` 等任何系统分区，重启即完全恢复**。
 
@@ -43,14 +43,14 @@
 
 > 如需图形界面管理 root 授权，请自行从 SukiSU-Nova 上游 Release 下载与上述**包名 / 版本号 / 签名证书 SHA-256** 完全一致的管理器 APK 安装（建议先装管理器再加载模块，便于首次扫描缓存 UID）。
 
-### GitHub Release 产物与校验清单（`v0.1.0-wip`）
+### GitHub Release 产物与校验清单（`v1.0.0`）
 
 | 附件 | 大小 | SHA-256 | 用途 |
 | --- | --- | --- | --- |
-| `kernelsu.ko` | `v1.0.0 待发布` | `v1.0.0 待发布` | 已暂扣：待第 5.1 节 4 项 5.4.147 审计修复合入并通过验证后于 `v1.0.0` 提供 |
+| `kernelsu.ko` | `551,816 B` | `45653a112ab18992b5a5d2812ded46e557674e6f67cf1e9c005de5956e236530` | 适配 `renoir` 5.4.147、修复 4 项审计缺陷并 `--strip-debug` 的 SukiSU-Nova LKM |
 | `absloader` | `7,880 B` | `24be26d537dfb9da96fa4e31855b601897004ebcccfc7de16542b0a3fbe23847` | 无外部依赖的静态 aarch64 加载器（按 `/proc/kallsyms` 修补未导出符号） |
 | `renoir_probe` | `110,680 B` | `5ccc94484244e5267b68c617fc694aa9301b2bcaf01447656a645d7fdaaee8a0` | `CVE-2023-33107` 临时 root 利用程序（v5） |
-| `sha256sums.txt` | — | — | Release 附件 SHA-256 校验文件（当前仅含 `absloader` 与 `renoir_probe`） |
+| `sha256sums.txt` | — | — | Release 附件 SHA-256 校验文件（含以上三项文件） |
 
 ---
 
@@ -65,7 +65,7 @@ flowchart LR
     C --> D["4000 子进程回收 UAF 页 -> addr_limit KERNEL_DS"]
     D --> E["KASLR slide 强校验 (init_task + init_cred)"]
     E --> F["内核态 SELinux Permissive + 父 Shell cred 提权"]
-    F --> G["kptr_restrict=0 -> absloader 修补 36 个未导出符号"]
+    F --> G["kptr_restrict=0 -> absloader 修补 41 个未导出符号"]
     G --> H["init_module(kernelsu.ko) -> SukiSU-Nova LKM 生效"]
 ```
 
@@ -179,7 +179,7 @@ cat /proc/sys/kernel/kptr_restrict
 
 > ⚠️ **必须确认 `cat /proc/sys/kernel/kptr_restrict` 输出为 `0`！** `absloader` 不会检查地址是否为 `0x0`；如果 `kptr_restrict` 非 `0`，未导出符号会被静默填成 `0x0`，正式加载会直接 panic。
 
-确认 `--dry` 输出 `missing=0` 且 `dry run, not loading` 后，正式加载：
+确认 `--dry` 输出 `undef=222`、`missing=0`（`181` 导出 + `41` 补丁符号）且 `dry run, not loading` 后，正式加载：
 
 ```sh
 rm -f /data/local/tmp/ksu-init.log
@@ -226,14 +226,14 @@ rm -f /data/local/tmp/ksu-init.log
 
 `module/patches/renoir-5.4-compat.patch` 基于上游 SukiSU-Nova `v3.0.0` 的 `kernel/` 目录生成（含从上游 `uapi/` 同步到 `include/uapi/` 的 8 个头文件），零硬编码本地路径。
 
-### 5.1 审计已确认、待合入 `v1.0.0` 的 4 项问题
+### 5.1 已修复并验证的 4 项 5.4.147 审计问题（`v1.0.0`）
 
-| 级别 | 位置 | 根因 | 状态 / 计划修复方向 |
+| 级别 | 位置 | 根因 | 修复与验证状态 |
 | --- | --- | --- | --- |
-| **CRITICAL** | `selinux/rules.c`（`apply_kernelsu_rules` / `handle_sepolicy`） | 原 `< 5.10` 路径使用非 `_irq` 的 `write_lock` + `preempt_enable()` 持锁运行 `GFP_KERNEL` 分配并篡改调用者 CPU 亲和性；而 5.4.147 `services.c` 读路径可在 IRQ/软中断上下文持有 `read_lock(&policy_rwlock)`，存在死锁/看门狗复位风险 | **待修复（`v1.0.0`）**：改用锁外构建/预分配 + IRQ 安全换入（避免原子上下文睡眠） |
-| **HIGH** | `include/util.h`（7 个调用点） | 源码树头文件编出的 `task_struct.pagefault_disabled` 偏移为 `0xb00`（`#2816`），而真机 `vmlinux.elf` 实测为 `0xb10`（`#2832`）；在 `stop_machine` 关中断路径下缺页会直接 panic，并误改 `+0xb00` 字段 | **待修复（`v1.0.0`）**：修正 `*_nofault` 访问真机偏移 `0xb10` 并复核反汇编无 `#2816` |
-| **HIGH** | `feature/mount_hide.c` + `infra/symbol_resolver.c` | `mounts_open` 等函数向 `p->show` 填入 `.cfi_jt` 跳板地址，而符号解析器返回非 `.cfi_jt` 真实函数地址，导致 `p->show != expected` 恒成立、`mount_hide` 静默失效 | **待修复（`v1.0.0`）**：`CONFIG_CFI_CLANG` 5.4 下解析 `show_{vfsmnt,mountinfo,vfsstat}*.cfi_jt` |
-| **MEDIUM** | `core/init.c`（`kernelsu_init_early`） | 裸汇编直接 `mov x19, x30` 破坏了 callee-saved 寄存器 `x19`，而 `do_one_initcall` 依赖 `x19` 保存 initcall 函数指针 | **待修复（`v1.0.0`）**：改用 16 字节对齐栈帧 `stp x19, x30, [sp, #-16]!` / `ldp x19, x30, [sp], #16` 完整保存并恢复 |
+| **CRITICAL** | `selinux/rules.c`（`apply_kernelsu_rules` / `handle_sepolicy`） | 原 `< 5.10` 路径使用非 `_irq` 的 `write_lock` + `preempt_enable()` 持锁运行 `GFP_KERNEL` 分配并篡改调用者 CPU 亲和性；而 5.4.147 `services.c` 读路径可在 IRQ/软中断上下文持有 `read_lock(&policy_rwlock)`，存在死锁/看门狗复位风险 | **✅ 已修复**：改用 `ksu_sepolicy_mutex` + `read_lock_irqsave` 调用零分配/零睡眠的 `policydb_write` 快照 + `kConfigOff=20` Android netlink flag 修正 + 锁外 `policydb_read` 修改与 `new_db->len` 更新 + `write_lock_irqsave` 校验 `latest_granting` 后原子换入 + 锁外 `policydb_destroy` 与 `reset_avc_cache` |
+| **HIGH** | `include/util.h` & `kernel_compat.h`（7 个调用点） | 源码树头文件编出的 `task_struct.pagefault_disabled` 偏移为 `0xb00`（`#2816`），而真机 `vmlinux.elf` 实测为 `0xb10`（`#2832`）；在 `stop_machine` 关中断路径下缺页会直接 panic，并误改 `+0xb00` 字段 | **✅ 已修复**：针对 `CONFIG_ARM64 && 5.4.147` 新增 `ksu_pagefault_{disable,enable}`（`preempt_{disable,enable}` + `current + 0xb10` + `barrier()`）及 `access_ok()`；反汇编验证全部 7 个函数共 **`32` 处 `#2832`、`0` 处 `#2816`** |
+| **HIGH** | `feature/mount_hide.c` + `infra/symbol_resolver.c` | `mounts_open` 等函数向 `p->show` 填入 `.cfi_jt` 跳板地址，而符号解析器返回非 `.cfi_jt` 真实函数地址，导致 `p->show != expected` 恒成立、`mount_hide` 静默失效 | **✅ 已修复**：`lookup_symbol_variant_cb` 支持 `$` LTO 后缀并在 `mod` 时停止（`< 6.6`），在 `CONFIG_CFI_CLANG`（`USE_KCFI=0`）下匹配 `show_{vfsmnt,mountinfo,vfsstat}*.cfi_jt`（`0xffffffc011492110/10c/108`） |
+| **MEDIUM** | `core/init.c`（`kernelsu_init_early`） | 裸汇编直接 `mov x19, x30` 破坏了 callee-saved 寄存器 `x19`，而 `do_one_initcall` 依赖 `x19` 保存 initcall 函数指针 | **✅ 已修复**：反汇编确认已使用 16 字节对齐栈帧 `stp x19, x30, [sp, #-0x10]!` / `ldp x19, x30, [sp], #0x10` 完整保存并恢复 |
 
 ### 5.2 其余 5.4.147 基础适配
 
